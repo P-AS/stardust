@@ -10,7 +10,7 @@ about 0.1 ms to restore.
 | Tool | What it does |
 |---|---|
 | `route` | The fastest way along a stage, starting from a movie that already finishes it |
-| `scatter` | The same job as `route`, searched in another way: for when `route` finds nothing more |
+| `scatter` | The same job as `route`, searched in another way. `route` has done better so far |
 | `boss` | The fastest way to land every hit on the Egg Mobile (Greenflower 3) and press the capsule |
 | `play` | Plays a movie from power-on without savestates: when each stage starts and ends, and whether every input is legal |
 
@@ -138,6 +138,12 @@ faster finish is saved at once. It reads the same files as `route` and shares th
 | `tournament`, `visits` | 3, 0.25 | |
 | `chain` | 0.5 | Chance that another burst follows |
 | `cells`, `bursts` | 8e6, 6e7 | Room for states (rounded up to a power of two) and bursts |
+
+**Compared with `route`**: use `route` first. Both started from the same Greenflower 2 movie, 480 frames before its
+finish, with 82 minutes on 24 threads each. `route` (`beam=1500 trials=300000`) gained 4 frames in 11.7 million
+attempts, `scatter` (`quantize_position=64 quantize_momentum=8`) 1 frame in 10.7 million, after about 7 minutes and
+then no more. Over the last 166 frames, 10 minutes each, `scatter` gained 1 frame with those settings and none with
+16 and 2 or 32 and 4. That is one run of each, so the defaults are not tuned.
 
 ## Credits
 
