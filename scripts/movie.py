@@ -50,11 +50,13 @@ def splice(movie, start, old_end, new):
 def main(a):
     if len(a) >= 3 and a[0] == "from-project":
         z = zipfile.ZipFile(a[1])
+        project = json.loads(z.read("project.json").decode("utf-8-sig"))
+        print("core:", project.get("core", {}).get("version", "unknown"))
         lines = z.read("input.input").decode().splitlines()
         write_bin(a[2], [parse_line(l) for l in lines if l.startswith("|")])
         if len(a) > 3:
             with open(a[3], "w") as f:
-                json.dump(json.loads(z.read("project.json").decode("utf-8-sig"))["settings"], f)
+                json.dump(project["settings"], f)
     elif len(a) >= 3 and a[0] == "to-lines":
         first = int(a[3]) if len(a) > 3 else 0
         frames = read_bin(a[1])[first:]

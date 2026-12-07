@@ -80,6 +80,7 @@ static int save_inputs(const char *dir, const input_t *in, int n) {
 // The work folder holds the pk3 files (or links to them) and "settings", the project's core
 // settings.
 static void start_game(const char *work) {
+    dprintf(1, "core: %s\n", CORE_VERSION);
     if (chdir(work)) {
         perror(work);
         exit(1);

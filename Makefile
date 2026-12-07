@@ -5,14 +5,19 @@ export CORE MINIBOX
 
 TOOLS = build/route build/boss build/play
 HEADERS = $(wildcard src/*.h)
+LINK = $(HEADERS) scripts/link.sh build/core.sh
 
 all: $(TOOLS)
 
-build/%: src/%.c $(HEADERS) scripts/link.sh
-	scripts/link.sh $< $@
+# looked at every time, but it only changes when the core does, and then every tool is built again
+build/core.sh: FORCE
+	@scripts/core.sh $@
 
-build/snapshot: tests/snapshot.c $(HEADERS) scripts/link.sh
-	scripts/link.sh $< $@
+build/%: src/%.c $(LINK)
+	scripts/link.sh build/core.sh $< $@
+
+build/snapshot: tests/snapshot.c $(LINK)
+	scripts/link.sh build/core.sh $< $@
 
 build/unit: tests/unit.c src/config.h src/dedup.h
 	@mkdir -p build
@@ -26,9 +31,11 @@ test: build/unit
 # make test-game WORK=folder MOVIE=movie.bin FRAMES="200 1960"
 test-game: build/snapshot build/play
 	for f in $(FRAMES); do build/snapshot $(WORK) $(MOVIE) $$f 2>/dev/null | grep -a "snapshot test\|differs" || exit 1; done
-	build/play $(WORK) $(MOVIE) 2>/dev/null | grep -a "^frame\|^[0-9]* frames"
+	build/play $(WORK) $(MOVIE) 2>/dev/null | grep -a "^core\|^frame\|^[0-9]* frames"
 
 clean:
 	rm -rf build
 
-.PHONY: all test test-game clean
+FORCE:
+
+.PHONY: all test test-game clean FORCE

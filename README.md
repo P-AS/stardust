@@ -28,6 +28,21 @@ make
 make test        # needs no game data
 ```
 
+### Updating the core
+
+The core is built into the tools, so they keep the version they were built with.
+
+1. Update the checkout, then do its native build again. Run `make -f native.mk clean` in its `waterbox` folder
+   first: its makefile does not notice every changed SRB2 header.
+2. `make` here. It notices the new build and builds every tool again, with the core's own compile flags.
+3. `make test-game WORK=work MOVIE=movie.bin FRAMES="200 1960"`. If stages finish on other frames than before, the
+   update changed the game and the movie no longer fits.
+
+Every tool starts by printing the core's commit, and `movie.py from-project` prints the one the project was made
+with. Use the same one in both. `-dirty` means uncommitted changes. "native build may be older" means that the
+core's source files or flags are newer than its native build; switching branches can cause that too, and a new
+native build clears it.
+
 ## Use
 
 1. Make a work folder with the game's `srb2.pk3`, `zones.pk3`, `characters.pk3` and `music.pk3` (links will do).
