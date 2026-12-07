@@ -45,7 +45,8 @@ native build clears it.
 
 ## Use
 
-1. Make a work folder with the game's `srb2.pk3`, `zones.pk3`, `characters.pk3` and `music.pk3` (links will do).
+1. Make a work folder with the game's `srb2.pk3`, `zones.pk3` and `characters.pk3` (links will do). `music.pk3` is
+   optional.
 2. Take the movie and the core's settings out of a project:
    `scripts/movie.py from-project run.chimeraProject movie.bin work/settings`
 3. Search: `build/route examples/gfz1.conf`. Any setting can be changed on the command line, as in
