@@ -10,6 +10,7 @@ about 0.1 ms to restore.
 | Tool | What it does |
 |---|---|
 | `route` | The fastest way along a stage, starting from a movie that already finishes it |
+| `scatter` | The same job as `route`, searched in another way: for when `route` finds nothing more |
 | `boss` | The fastest way to land every hit on the Egg Mobile (Greenflower 3) and press the capsule |
 | `play` | Plays a movie from power-on without savestates: when each stage starts and ends, and whether every input is legal |
 
@@ -101,10 +102,51 @@ units of the movie's line, so it will not find a different route by itself.
 | `explore` | 0.3 | Share of attempts that do not follow the movie's inputs |
 | `quantize_position`, `quantize_momentum` | 16, 2 | |
 
+## How `scatter` works
+
+It remembers the best way found to reach each kind of state, anywhere in the stage. Over and over it picks one,
+plays random bursts of `chunk` frames from there, and remembers every new or better state on the way.
+
+- **States**: two states are the same kind when they round to the same position, momentum and time
+  (`quantize_position`, `quantize_momentum`, `quantize_time`). Time counts because being early is not always better:
+  enemies and platforms move. Of the same kind, the one with the best reward is kept; the reward is `route`'s.
+- **Picking**: every place on the route has the same chance. There, the best of a few random states is taken
+  (`tournament`), and those picked often before count less (`visits`). Some picks come from the movie's line (`root`)
+  or from the way to the fastest finish so far (`hot`).
+- **Bursts**: attempts are made as in `route`. After one that found something, another may follow from its end
+  (`chain`).
+- **Limits**: a state more than `behind` frames behind the fastest finish so far is dropped.
+- **Memory**: a burst is kept as its random seed, in 24 bytes. When memory is full, the worst half of every place's
+  states goes.
+- **Check**: as in `route`, a state is played again before it is used, and must come out the same. A finish is played
+  once more without savestates before it is saved.
+
+It does not end by itself: set `seconds`, or `patience` to stop when nothing faster was found for that long. Every
+faster finish is saved at once. It reads the same files as `route` and shares the settings `work`, `movie`, `out`,
+`start`, `goal`, `chunk`, `workers`, `max_dev`, `z_weight`, `speed_weight`, `dev_weight`, `explore`,
+`quantize_position` and `quantize_momentum`; those that only `route` has are ignored. Its own:
+
+| Setting | Default | |
+|---|---|---|
+| `seconds` | 3600 | How long to search |
+| `patience` | 0 | Stop after this many seconds without a faster finish; 0: never |
+| `report` | 60 | Seconds between reports |
+| `batch` | 100 | Attempts per picked state |
+| `behind` | 8 | |
+| `quantize_time` | 4 | Frames |
+| `root`, `hot` | 0.05, 0.15 | Shares of the picks |
+| `tournament`, `visits` | 3, 0.25 | |
+| `chain` | 0.5 | Chance that another burst follows |
+| `cells`, `bursts` | 8e6, 6e7 | Room for states (rounded up to a power of two) and bursts |
+
 ## Credits
 
 Breadth-first search with a reward, and dropping duplicates by a hash of rounded state, are ideas from
 [JaffarPlus](https://github.com/ToolAssisted-run/jaffarPlus) by Sergio Martin (eien86). No code is taken from it.
+
+`scatter` follows the idea of Scattershot, Krithalith's search for Super Mario 64, as read in Tyler Kehne's
+[C++ port](https://github.com/TylerKehne/scattershot): keep the best way to every kind of state, go on from random
+ones, and store seeds instead of inputs. No code is taken from it.
 
 ## License
 

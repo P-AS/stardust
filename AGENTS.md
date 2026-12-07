@@ -22,7 +22,9 @@ build and use it, and how the searches work.
 
 ## Layout
 
-- `src/route.c`, `src/boss.c`, `src/play.c`: the tools.
+- `src/route.c`, `src/scatter.c`, `src/boss.c`, `src/play.c`: the tools.
+- `src/line.h`: the movie's line, progress along it and attempts, for `route` and `scatter`. `src/archive.h`:
+  `scatter`'s memory of states.
 - `src/engine.h`: starts the game, plays a frame, reads the player. `src/snap.h`: the savestate.
   `src/files.h`: the game's file reads during a search. `src/dedup.h`: the table that merges duplicates.
   `src/config.h`: settings files.

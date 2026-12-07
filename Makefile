@@ -3,7 +3,7 @@
 -include config.mk
 export CORE MINIBOX
 
-TOOLS = build/route build/boss build/play
+TOOLS = build/route build/scatter build/boss build/play
 HEADERS = $(wildcard src/*.h)
 LINK = $(HEADERS) scripts/link.sh build/core.sh
 
@@ -19,7 +19,7 @@ build/%: src/%.c $(LINK)
 build/snapshot: tests/snapshot.c $(LINK)
 	scripts/link.sh build/core.sh $< $@
 
-build/unit: tests/unit.c src/config.h src/dedup.h
+build/unit: tests/unit.c src/config.h src/dedup.h src/archive.h
 	@mkdir -p build
 	gcc -std=gnu2x -O2 -Wall -Wno-unused-function -o $@ $< -lm
 
