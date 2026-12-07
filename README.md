@@ -68,6 +68,9 @@ then keeps the best `beam` results.
 
 - **Reward**: how many frames a state is ahead of the movie at the same place on the route, plus something
   for speed (`speed_weight`).
+  Places only count as the same when both have speed shoes or neither has, so skipping them is not a lead.
+- **Distance**: the beam has a share for each distance from the movie's line (under 20, 60, 150 and 300 units, and
+  more). A false lead far from the line, such as a missed spring, cannot push out smaller real ones near it.
 - **Duplicates**: states that round to the same position and momentum count as one, and only the best is
   kept (`quantize_position`, `quantize_momentum`). This stops copies of one good line from filling the beam.
 - **Attempts**: mostly the movie's own inputs from the same place on the route with changed directions,
@@ -86,7 +89,7 @@ units of the movie's line, so it will not find a different route by itself.
 | `goal` | 0 | 0: finish the stage. N: reach the place the movie reaches N frames after `start` |
 | `chunk` | 12 | Frames per step (at most 32) |
 | `beam` | 2000 | States kept per step |
-| `per_parent` | 20 | Results one state may add to the next beam |
+| `per_parent` | 20 | Results one state may add to the next beam; more in the first steps, when there are few states |
 | `trials` | 400000 | Attempts per step |
 | `batch` | 200 | Attempts per loaded state |
 | `rounds` | 1 | Each round starts from the best line so far |

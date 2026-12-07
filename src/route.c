@@ -19,6 +19,11 @@
 #define MAX_STEPS 400
 #define MAX_REF 4096
 
+// Distances from the line. Each band has its own share of the beam: a false lead far from the line
+// (a missed spring, a cut corner that leads nowhere) cannot push out smaller real ones near it.
+#define BANDS 5
+static const double BAND[BANDS] = {20, 60, 150, 300, 1e18};
+
 typedef struct {
     int start, frames, workers, chunk, beam, per_parent, batch, rounds, goal;
     long trials;
@@ -36,13 +41,13 @@ typedef struct {
     int parent; // in the step before
     int n;      // frames used: less than a chunk only for a finish
     int isref;
-    float reward, prog;
+    float reward, prog, dev;
     UINT64 digest;
     input_t in[MAX_CHUNK];
 } cand_t;
 
 typedef struct {
-    volatile long jobs, trials, fails;
+    volatile long jobs, trials, died, hurt, far;
     volatile int lock, errors, wins, nref;
     long dropped;
     double win_score;
@@ -70,8 +75,14 @@ static int finished(const pstate_t *s, double prog) {
     return O.goal ? prog >= O.goal : s->exiting;
 }
 
+static int same_shoes(const pstate_t *a, const pstate_t *b) {
+    enum { MARGIN = 70 }; // they may run out a little earlier or later than in the movie
+    return !(a->shoes > MARGIN && !b->shoes) && !(b->shoes > MARGIN && !a->shoes);
+}
+
 // Where on the movie's line is this state? Answers in frames of the movie, with a fraction.
-// Only looks near `from`, so a route that crosses itself is not confused.
+// Only looks near `from`, so a route that crosses itself is not confused, and only where the movie
+// has speed shoes if this state has them and the other way round: skipping them is not progress.
 static double progress(const pstate_t *s, double from, double *dev) {
     int lo = (int)from - 12, hi = (int)from + 3 * O.chunk + 12, best = -1;
     if (lo < 0) lo = 0;
@@ -79,6 +90,7 @@ static double progress(const pstate_t *s, double from, double *dev) {
     double bd = 1e18, bt = 0;
     for (int i = lo; i <= hi; i++) {
         const pstate_t *a = &G->ref[i].s, *b = &G->ref[i + 1].s;
+        if (!same_shoes(a, s)) continue;
         double dx = b->x - a->x, dy = b->y - a->y, dz = (b->z - a->z) * O.z_weight;
         double px = s->x - a->x, py = s->y - a->y, pz = (s->z - a->z) * O.z_weight;
         double l = dx * dx + dy * dy + dz * dz, t = l > 0 ? (px * dx + py * dy + pz * dz) / l : 0;
@@ -88,7 +100,7 @@ static double progress(const pstate_t *s, double from, double *dev) {
         if (d < bd) bd = d, best = i, bt = t;
     }
     *dev = best < 0 ? 1e9 : sqrt(bd);
-    return best + bt;
+    return best < 0 ? from : best + bt;
 }
 
 static double reward(const pstate_t *s, double prog, double dev, int frames) {
@@ -213,26 +225,32 @@ static void trial(cand_t *o, const cand_t *from, int parent, int frames0, int re
         int f = frames0 + k;
         input_t i = replay ? G->ref[f < G->nref ? f : G->nref - 1].in
                            : plan_input(&plan, &s, from->prog, k);
-        if (!legal(i)) break;
+        if (!legal(i)) return;
         step(i);
         o->in[o->n++] = i;
         s = player_state();
-        if (s.dead || (s.hurt && !replay)) break;
+        if (s.dead || (s.hurt && !replay)) {
+            __sync_fetch_and_add(s.dead ? &G->died : &G->hurt, 1);
+            return;
+        }
         prog = progress(&s, prog, &dev);
         if (finished(&s, prog)) {
             report_finish(o, &s, f + 1);
             return;
         }
-        if (dev > O.max_dev && !replay) break;
+        if (dev > O.max_dev && !replay) {
+            __sync_fetch_and_add(&G->far, 1);
+            return;
+        }
         if (k < O.chunk - 1) continue;
         o->prog = prog;
+        o->dev = dev;
         o->reward = reward(&s, prog, dev, f + 1);
         o->digest = chimera_state_digest();
         // the movie's line gets a key of its own, so nothing can replace it
         dedup_put(&D, replay ? 2 : state_key(&s), replay ? 1e9 : o->reward, o);
         return;
     }
-    __sync_fetch_and_add(&G->fails, 1);
 }
 
 static int path_to(int step, int index, input_t *out) {
@@ -291,11 +309,20 @@ static int by_reward(const void *a, const void *b) {
     return (x < y) - (x > y);
 }
 
-// The next beam: the movie's line, then the best rewards, at most per_parent from one state.
-static int select_beam(int st, int *unique, float *best) {
+typedef struct {
+    int unique, kept[BANDS];
+    float best[BANDS];
+} selection_t;
+
+// The next beam: the movie's line, then the best rewards of every band, then the best of the rest.
+// At most per_parent from one state, but the first steps have few states to start from, and then
+// one may add more, so that the beam can fill.
+static int select_beam(int st, selection_t *sel) {
     cand_t **v = malloc(D.size * sizeof *v);
     int *used = calloc(O.beam, sizeof *used), n = 0, k = 0;
-    *best = -1e9;
+    int most = 2 * O.beam / G->nbeam[st], share = (O.beam - 1) / BANDS;
+    if (most < O.per_parent) most = O.per_parent;
+    memset(sel, 0, sizeof *sel);
     for (size_t i = 0; i < D.size; i++) {
         if (!D.slots[i].key) continue;
         cand_t *c = (cand_t *)(D.items + i * D.item);
@@ -305,10 +332,19 @@ static int select_beam(int st, int *unique, float *best) {
             v[n++] = c;
     }
     qsort(v, n, sizeof *v, by_reward);
-    if (n) *best = v[0]->reward;
-    for (int i = 0; i < n && k < O.beam; i++)
-        if (used[v[i]->parent]++ < O.per_parent) BEAM[st + 1][k++] = *v[i];
-    *unique = n;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < n && k < O.beam; i++) {
+            if (!v[i]) continue;
+            int b = 0;
+            while (v[i]->dev > BAND[b])
+                b++;
+            if ((!pass && sel->kept[b] >= share) || used[v[i]->parent] >= most) continue;
+            if (!sel->kept[b]++) sel->best[b] = v[i]->reward;
+            used[v[i]->parent]++;
+            BEAM[st + 1][k++] = *v[i];
+            v[i] = NULL;
+        }
+    sel->unique = n;
     free(v);
     free(used);
     return k;
@@ -355,7 +391,7 @@ static int search(int round, input_t *out) {
         double t0 = now();
         dedup_clear(&D);
         G->step = st;
-        G->jobs = G->trials = G->fails = 0;
+        G->jobs = G->trials = G->died = G->hurt = G->far = 0;
         long njobs = (O.trials + O.batch - 1) / O.batch;
         if (njobs < G->nbeam[st]) njobs = G->nbeam[st];
         for (int i = 0; i < O.workers; i++)
@@ -373,13 +409,18 @@ static int search(int round, input_t *out) {
             memcpy(out + n, G->win.in, G->win.n * sizeof *out);
             return n + G->win.n;
         }
-        int unique;
-        float best;
-        G->nbeam[st + 1] = select_beam(st, &unique, &best);
-        printf("  step %d frame %d: ahead %.2f, %d states kept of %d, %ld trials, %.0f%% failed, "
-               "%ld dropped, %.1fs\n",
-               st, O.start + (st + 1) * O.chunk, best, G->nbeam[st + 1], unique, G->trials,
-               100. * G->fails / G->trials, *D.dropped, now() - t0);
+        selection_t sel;
+        double all = G->trials / 100.;
+        G->nbeam[st + 1] = select_beam(st, &sel);
+        printf("  step %d frame %d: %d states kept of %d; ahead (by distance from the line)", st,
+               O.start + (st + 1) * O.chunk, G->nbeam[st + 1], sel.unique);
+        for (int b = 0; b < BANDS; b++)
+            if (sel.kept[b] && b < BANDS - 1)
+                printf(" <%.0f: %.2f", BAND[b], sel.best[b]);
+            else if (sel.kept[b])
+                printf(" more: %.2f", sel.best[b]);
+        printf("; %ld trials, %.0f%% died, %.0f%% hurt, %.0f%% too far, %ld dropped, %.1fs\n",
+               G->trials, G->died / all, G->hurt / all, G->far / all, *D.dropped, now() - t0);
         fflush(stdout);
         if (!G->nbeam[st + 1]) return 0;
     }

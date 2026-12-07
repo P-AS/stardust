@@ -106,6 +106,7 @@ static int legal(input_t i) {
 typedef struct {
     double x, y, z, mx, my, mz, v;
     int ground, exiting, dead, hurt;
+    int shoes; // tics of speed shoes left
     unsigned flags;
     unsigned short ang;
 } pstate_t;
@@ -127,6 +128,7 @@ static pstate_t player_state(void) {
     s.exiting = p->exiting != 0;
     s.dead = p->playerstate != PST_LIVE;
     s.hurt = p->powers[pw_flashing] != 0;
+    s.shoes = p->powers[pw_sneakers];
     return s;
 }
 
