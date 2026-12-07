@@ -8,6 +8,15 @@
 
 #define DEDUP_PROBE 64
 
+// In a loop that waits for another worker.
+static inline void cpu_relax(void) {
+#ifdef __x86_64__
+    __builtin_ia32_pause();
+#else
+    __asm__ volatile("yield");
+#endif
+}
+
 typedef struct {
     volatile int lock;
     volatile uint64_t key; // 0 = empty
@@ -44,7 +53,7 @@ static int dedup_put(dedup_t *d, uint64_t key, float reward, const void *item) {
         slot_t *s = &d->slots[i];
         if (s->key && s->key != key) continue;
         while (__sync_lock_test_and_set(&s->lock, 1))
-            __builtin_ia32_pause();
+            cpu_relax();
         int mine = !s->key || s->key == key, better = !s->key || reward > s->reward;
         if (mine && better) {
             memcpy(d->items + i * d->item, item, d->item);

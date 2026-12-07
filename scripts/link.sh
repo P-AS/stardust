@@ -11,7 +11,9 @@ F="-std=gnu2x -O2 -march=native -fwrapv -fno-strict-aliasing -DNDEBUG -DMAXVIDWI
 I="-Iplatform -Icompat -I../extern/openmpt -I../extern/SRB2/src -I../extern/SRB2/src/blua
  -I../extern/SRB2/libs/zlib -I../extern/SRB2/libs/libpng-src -I../build/pngconf -I$MINIBOX/extern/libco
  -Inative-shim -I$MINIBOX/source/guest/include -I$MINIBOX/extern/jsmn -I."
-gcc $F $I -g -Wall -Wno-unused-function -c -o "$OUT.o" "$SRC"
+# on aarch64 the core computes as x86-64 does (no fused multiply-add, signed char), and so must the tool
+ARITH=$(printf 'include sources.mk\n$(info $(ARITH_FLAGS))\nx:;@:\n' | make -s -f -)
+gcc $F $ARITH $I -g -Wall -Wno-unused-function -c -o "$OUT.o" "$SRC"
 # the core's own makefiles know which objects and wrapped symbols belong together
 WRAP=$(printf 'include sources.mk\n$(info $(WRAP_FLAGS))\nx:;@:\n' | make -s -f -)
 OBJS=$(printf 'include native.mk\n$(info $(CORE_OBJS) $(SRB2_OBJS) $(PNG_OBJS) $(XIPH_OBJS) $(GME_OBJS) $(OPENMPT_OBJS) $(MIDIFM_OBJS) $(ZLIB_OBJS))\nnone:;@:\n.DEFAULT_GOAL := none\n' | make -s -f - MINIBOX_DIR="$MINIBOX")

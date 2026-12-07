@@ -189,7 +189,7 @@ static double finish_score(const pstate_t *s, int frames) {
 static void report_finish(const cand_t *o, const pstate_t *s, int frames) {
     double score = finish_score(s, frames);
     while (__sync_lock_test_and_set(&G->lock, 1))
-        __builtin_ia32_pause();
+        cpu_relax();
     G->wins++;
     if (score < G->win_score) {
         G->win_score = score;

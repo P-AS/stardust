@@ -29,6 +29,7 @@ typedef struct {
 } snap_t;
 static snap_t *SN;
 static char *SNP;
+static unsigned long g_page; // 4 KB on x86-64; 4, 16 or 64 KB on aarch64
 
 static void *shared(size_t bytes) {
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE,
@@ -53,14 +54,23 @@ static void snap_reexec(char **argv) {
 
 // libc's wrappers write errno, which is in a protected page
 static long snap_syscall(long n, long a, long b, long c) {
+#if defined(__x86_64__)
     long r;
     __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
     return r;
+#elif defined(__aarch64__)
+    register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b,
+                     x2 __asm__("x2") = c;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    return x0;
+#else
+#error "x86-64 and aarch64 only"
+#endif
 }
 
 static void snap_fault(int sig, siginfo_t *si, void *u) {
     (void)sig, (void)u;
-    unsigned long a = (unsigned long)si->si_addr & ~4095UL;
+    unsigned long a = (unsigned long)si->si_addr & ~(g_page - 1);
     int ok = 0;
     for (int i = 0; i < SN->nr && !ok; i++)
         ok = a >= SN->lo[i] && a < SN->hi[i];
@@ -69,18 +79,19 @@ static void snap_fault(int sig, siginfo_t *si, void *u) {
         snap_syscall(SYS_write, 2, (long)m, sizeof m - 1);
         snap_syscall(SYS_exit_group, 139, 0, 0);
     }
-    volatile unsigned long *d = (volatile unsigned long *)(SNP + (size_t)SN->n * 4096);
+    volatile unsigned long *d = (volatile unsigned long *)(SNP + SN->n * g_page);
     const unsigned long *s = (const unsigned long *)a;
-    for (int i = 0; i < 512; i++)
+    for (unsigned long i = 0; i < g_page / sizeof *d; i++)
         d[i] = s[i];
     SN->addr[SN->n++] = a;
-    snap_syscall(SYS_mprotect, a, 4096, PROT_READ | PROT_WRITE);
+    snap_syscall(SYS_mprotect, a, g_page, PROT_READ | PROT_WRITE);
 }
 
 // Once per process, after fork(): the copies are private to it.
 static void snap_alloc(void) {
     SN = shared(sizeof *SN);
-    SNP = shared((size_t)SNAP_MAX * 4096);
+    g_page = sysconf(_SC_PAGESIZE);
+    SNP = shared(SNAP_MAX * g_page);
 }
 
 static void snap_take(void) {
@@ -120,9 +131,15 @@ static void snap_take(void) {
 
 static void snap_load(void) {
     for (int i = 0; i < SN->n; i++) {
-        unsigned long *d = (unsigned long *)SN->addr[i], c = 512;
-        const unsigned long *s = (const unsigned long *)(SNP + (size_t)i * 4096);
+        void *d = (void *)SN->addr[i];
+        const void *s = SNP + i * g_page;
+#ifdef __x86_64__
+        unsigned long c = g_page / 8;
         __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(c)::"memory");
+#else
+        memcpy(d, s, g_page);
+        __asm__ volatile("" ::: "memory");
+#endif
     }
 }
 #endif

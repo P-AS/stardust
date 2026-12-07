@@ -36,4 +36,5 @@ build and use it, and how the searches work.
 - A result counts only when `play` reproduces it from power-on.
 - Never change the core's checkout from here, and never commit game data or movies.
 - Write files with `open()`, as `save_inputs()` does: the core redirects `fopen()` writes to memory.
+- Keep x86-64 and aarch64 working. Never assume 4 KB pages: `snap.h` asks the system for the page size.
 - Format C with `clang-format`.

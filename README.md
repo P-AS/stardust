@@ -15,7 +15,9 @@ about 0.1 ms to restore.
 
 ## Build
 
-Linux, x86-64. Needs gcc, make, python3, and a `chimera-core-srb2` checkout whose native build is done.
+Linux, on x86-64 or aarch64. Needs gcc, make, python3, and a `chimera-core-srb2` checkout whose native build is done.
+
+aarch64 is new and has only run in emulators so far, with 4 KB and 16 KB pages. macOS is not supported.
 
 ```
 cat > config.mk <<END
@@ -84,3 +86,8 @@ units of the movie's line, so it will not find a different route by itself.
 
 Breadth-first search with a reward, and dropping duplicates by a hash of rounded state, are ideas from
 [JaffarPlus](https://github.com/ToolAssisted-run/jaffarPlus) by Sergio Martin (eien86). No code is taken from it.
+
+## License
+
+0BSD, see [LICENSE](LICENSE). The built programs also contain SRB2 and the core, so sharing those has to follow
+SRB2's license, the GPL.
