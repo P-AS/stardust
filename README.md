@@ -1,0 +1,86 @@
+# Stardust
+
+Searches for faster inputs for tool-assisted speedruns of Sonic Robo Blast 2 2.2, by playing the real
+game many thousands of times a second.
+
+It links to the native objects of the [SRB2 core for Chimera](https://github.com/P-AS/chimera-core-srb2),
+so a result plays the same in Chimera. Drawing and sound are off, and a savestate inside the process takes
+about 0.1 ms to restore.
+
+| Tool | What it does |
+|---|---|
+| `route` | The fastest way along a stage, starting from a movie that already finishes it |
+| `boss` | The fastest way to land every hit on the Egg Mobile (Greenflower 3) and press the capsule |
+| `play` | Plays a movie from power-on without savestates: when each stage starts and ends, and whether every input is legal |
+
+## Build
+
+Linux, x86-64. Needs gcc, make, python3, and a `chimera-core-srb2` checkout whose native build is done.
+
+```
+cat > config.mk <<END
+CORE = /path/to/chimera-core-srb2
+MINIBOX = /path/to/chimera-common-minibox
+END
+make
+make test        # needs no game data
+```
+
+## Use
+
+1. Make a work folder with the game's `srb2.pk3`, `zones.pk3`, `characters.pk3` and `music.pk3` (links will do).
+2. Take the movie and the core's settings out of a project:
+   `scripts/movie.py from-project run.chimeraProject movie.bin work/settings`
+3. Search: `build/route examples/gfz1.conf`. Any setting can be changed on the command line, as in
+   `build/route examples/gfz1.conf beam=4000`. The result is `best.bin` in the `out` folder.
+4. Put it in the movie. What follows moves to fit:
+   `scripts/movie.py splice movie.bin <start> <old finish> best.bin new.bin`
+5. Check it from power-on: `build/play work new.bin`
+6. `scripts/movie.py to-lines new.bin lines.txt` writes Chimera input lines.
+
+The game prints to stderr, so `2>/dev/null` gives a readable log.
+
+A change in one stage can change the random numbers of the next. Stages without random parts just move;
+a boss usually has to be searched again.
+
+## How `route` works
+
+All kept states are on the same frame. Every step plays each of them `chunk` frames further in many ways,
+then keeps the best `beam` results.
+
+- **Reward**: how many frames a state is ahead of the movie at the same place on the route, plus something
+  for speed (`speed_weight`).
+- **Duplicates**: states that round to the same position and momentum count as one, and only the best is
+  kept (`quantize_position`, `quantize_momentum`). This stops copies of one good line from filling the beam.
+- **Attempts**: mostly the movie's own inputs from the same place on the route with changed directions,
+  jumps and spins; the rest (`explore`) head for a point further on.
+- **Finish**: the first step in which a state finishes holds the fastest finish, so the search stops there.
+  The movie's own line is always kept, so a round cannot end slower than the movie it started from.
+- **Check**: before a state is used, its inputs are replayed and the game's digest must match.
+
+Limits: it samples, so it cannot prove that a result is the fastest possible. It only looks within `max_dev`
+units of the movie's line, so it will not find a different route by itself.
+
+| Setting | Default | |
+|---|---|---|
+| `work`, `movie`, `out` | `work`, `movie.bin`, `.` | Folders and the movie to start from |
+| `start` | 0 | The stage's first input frame |
+| `goal` | 0 | 0: finish the stage. N: reach the place the movie reaches N frames after `start` |
+| `chunk` | 12 | Frames per step (at most 32) |
+| `beam` | 2000 | States kept per step |
+| `per_parent` | 20 | Results one state may add to the next beam |
+| `trials` | 400000 | Attempts per step |
+| `batch` | 200 | Attempts per loaded state |
+| `rounds` | 1 | Each round starts from the best line so far |
+| `workers` | all threads | |
+| `max_dev` | 500 | Furthest distance from the movie's line |
+| `z_weight` | 0.5 | How much height counts in that distance |
+| `speed_weight` | 4 | |
+| `dev_weight` | 0 | Penalty per 100 units from the line |
+| `explore` | 0.3 | Share of attempts that do not follow the movie's inputs |
+| `quantize_position`, `quantize_momentum` | 16, 2 | |
+
+## Credits
+
+Breadth-first search with a reward, and dropping duplicates by a hash of rounded state, are ideas from
+[JaffarPlus](https://github.com/ToolAssisted-run/jaffarPlus) by Sergio Martin (eien86). No code is taken from it.

@@ -1,0 +1,5 @@
+build/
+out/
+*.pk3
+__pycache__/
+config.mk
