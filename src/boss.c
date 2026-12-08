@@ -5,7 +5,10 @@
 //
 // Level k is "k hits landed". Every level starts from the states kept after the hit before and
 // tries plans for the next one. Fast hits are kept, and also some that are a few frames slower
-// (`slack`), because the fastest hit may leave Metal badly placed for the next.
+// (`slack`), because the fastest hit may leave Metal badly placed for the next. With `beat`, states
+// that can no longer press the capsule before that frame are dropped.
+//
+// Every level's kept states are saved in `out`; `from` goes on from them, `to` stops after a level.
 //
 // The boss: a hit makes him safe for about 40 tics. He stands still for 24, then flies about 300
 // units at 80 degrees to the left or right of Metal, side by the random numbers. The plan that
@@ -53,8 +56,8 @@ typedef struct {
 } shared_t;
 
 static struct {
-    int start, workers, beam, hits;
-    double seconds, cap_x, cap_y, q_pos, q_mom, reuse_local, reuse_global;
+    int start, workers, beam, hits, from, to, beat, gap, wait;
+    double seconds[MAX_LEVEL], cap_x, cap_y, q_pos, q_mom, reuse_local, reuse_global;
 } O;
 static shared_t *G;
 static local_t *L; // good plans for the state this worker is on
@@ -452,15 +455,25 @@ static int by_frame(const void *a, const void *b) {
     return (*(cand_t **)a)->frame - (*(cand_t **)b)->frame;
 }
 
+// The last frame a level's states are kept from. Attempts may run longer: a hit that is a little
+// late still shows which plans work.
+static int keep_until(int lv) {
+    int f = G->best + G->slack[lv];
+    int must = O.beat - 1 - (lv < LAST ? O.wait + O.gap * (O.hits - lv) : 0);
+    return O.beat && must < f ? must : f;
+}
+
 // Shares the beam between the frames inside the slack, without two results that round to the same
 // state.
 static int select_beam(int lv, int *at_best) {
     static cand_t *v[POOL];
     static uint64_t seen[MAX_BEAM];
-    int n = 0, k = 0, quota = O.beam / (G->slack[lv] + 1), frame = -1, used = 0;
+    int n = 0, k = 0, end = keep_until(lv), frame = -1, used = 0;
     *at_best = 0;
+    if (end < G->best) return 0;
+    int quota = O.beam / (end - G->best + 1);
     for (int i = 0; i < POOL; i++)
-        if (G->pool[i].ok && G->pool[i].frame <= G->best + G->slack[lv]) v[n++] = &G->pool[i];
+        if (G->pool[i].ok && G->pool[i].frame <= end) v[n++] = &G->pool[i];
     for (int i = n - 1; i > 0; i--) {
         int j = rnd() % (i + 1);
         cand_t *t = v[i];
@@ -498,7 +511,7 @@ static int run_level(int lv) {
     }
     for (int i = 0; i < O.workers; i++)
         if (!fork()) worker(i + lv * 100);
-    while (now() - t0 < O.seconds && !G->errors)
+    while (now() - t0 < O.seconds[lv] && !G->errors)
         usleep(50000);
     G->stop = 1;
     while (wait(NULL) > 0) {
@@ -512,6 +525,34 @@ static int run_level(int lv) {
            G->hits ? G->best : -1, G->hits ? at_best : 0, G->nbeam[lv], G->trials, G->hits,
            now() - t0);
     return G->nbeam[lv];
+}
+
+// ---- saved levels ------------------------------------------------------------------------------
+
+static int whole(int fd, void *p, size_t n, int out) {
+    for (size_t d = 0; d < n;) {
+        ssize_t r = out ? write(fd, (char *)p + d, n - d) : read(fd, (char *)p + d, n - d);
+        if (r <= 0) return 0;
+        d += r;
+    }
+    return 1;
+}
+
+// Writes or reads a level's kept states and plans. Only for the same build and the same movie.
+static int level_file(const char *out, int lv, int save) {
+    char path[4200];
+    int want[4] = {sizeof(cand_t), O.start, lv, NGLOBAL}, h[4];
+    memcpy(h, want, sizeof h);
+    snprintf(path, sizeof path, "%s/level%d.bin", out, lv);
+    int fd = open(path, save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0644);
+    int ok = fd >= 0 && whole(fd, h, sizeof h, save) && !memcmp(h, want, sizeof h) &&
+             whole(fd, &G->nbeam[lv], sizeof(int), save) && G->nbeam[lv] > 0 &&
+             G->nbeam[lv] <= MAX_BEAM && whole(fd, (void *)&G->nplan[lv], sizeof(int), save) &&
+             whole(fd, G->plan[lv], sizeof G->plan[lv], save) &&
+             whole(fd, G->beam[lv], G->nbeam[lv] * sizeof(cand_t), save);
+    if (fd >= 0) ok &= !close(fd);
+    if (!ok) printf("STOPPED: cannot %s %s\n", save ? "write" : "use", path);
+    return ok;
 }
 
 int main(int argc, char **argv) {
@@ -535,7 +576,11 @@ int main(int argc, char **argv) {
     O.start = cfg_num(&c, "start", 0);
     O.hits = cfg_num(&c, "hits", 8);
     O.workers = cfg_num(&c, "workers", sysconf(_SC_NPROCESSORS_ONLN));
-    O.seconds = cfg_num(&c, "seconds", 150);
+    O.from = cfg_num(&c, "from", 1);
+    O.to = cfg_num(&c, "to", O.hits + 1);
+    O.beat = cfg_num(&c, "beat", 0);
+    O.gap = cfg_num(&c, "gap", 39);
+    O.wait = cfg_num(&c, "capsule_wait", 172);
     O.beam = cfg_num(&c, "beam", MAX_BEAM);
     O.cap_x = cfg_num(&c, "capsule_x", 4480);
     O.cap_y = cfg_num(&c, "capsule_y", 3712);
@@ -543,30 +588,43 @@ int main(int argc, char **argv) {
     O.q_mom = cfg_num(&c, "quantize_momentum", 1);
     O.reuse_local = cfg_num(&c, "reuse_local", .2);
     O.reuse_global = cfg_num(&c, "reuse_global", .2);
-    const char *s = cfg_str(&c, "slack", "10,8,7,6,5,4,4,3");
+    const char *s = cfg_str(&c, "seconds", "150");
+    for (int i = 1; i < MAX_LEVEL; i++) { // the last number counts for the levels after it too
+        O.seconds[i] = atof(s);
+        if (strchr(s, ',')) s = strchr(s, ',') + 1;
+    }
+    s = cfg_str(&c, "slack", "10,8,7,6,5,4,4,3");
     for (int i = 1; i < MAX_LEVEL; i++) {
         G->slack[i] = s ? atoi(s) : 2;
         if (s && (s = strchr(s, ','))) s++;
     }
     if (cfg_unknown(&c)) return 1;
     LAST = O.hits + 1;
-    if (LAST >= MAX_LEVEL || O.beam < 1 || O.beam > MAX_BEAM || O.start >= nmovie) {
+    if (LAST >= MAX_LEVEL || O.beam < 1 || O.beam > MAX_BEAM || O.start >= nmovie || O.from < 1 ||
+        O.to < O.from || O.to > LAST) {
         fprintf(stderr, "a setting is out of range\n");
         return 1;
     }
     G->slack[LAST] = 0;
     rng_seed((unsigned long long)(now() * 1e6));
+    if (O.from > 1 && !level_file(out, O.from - 1, 0)) return 1;
     start_game(work);
     while (g_frame < O.start)
         step(movie[g_frame]);
     headless();
     long trials = 0;
-    for (int lv = 1; lv <= LAST; lv++) {
+    for (int lv = O.from; lv <= O.to; lv++) {
         if (!run_level(lv)) {
-            printf("nothing landed\n");
+            printf(G->hits ? "nothing fast enough\n" : "nothing landed\n");
             return 2;
         }
         trials += G->trials;
+        if (lv < LAST && !level_file(out, lv, 1)) return 1;
+    }
+    if (O.to < LAST) {
+        printf("result: stopped after level %d, %ld trials\n", O.to, trials);
+        fflush(stdout);
+        _exit(0);
     }
     const cand_t *b = &G->beam[LAST][0];
     printf("result: frame %d (%d frames), %ld trials\n", b->frame, b->n, trials);
