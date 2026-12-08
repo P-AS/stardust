@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Converts movies between Chimera projects and the .bin files that Stardust uses.
+"""Converts movies between Chimera projects and the .bin files that Trailblazer uses.
 
   movie.py from-project run.chimeraProject movie.bin [settings]
       Takes the movie out of a project. With a third name, also writes the core's settings there.

@@ -1,6 +1,6 @@
-# Stardust
+# Trailblazer
 
-Stardust is a bruteforcer for tool-assisted speedruns of Sonic Robo Blast 2 2.2. You give it a movie that already
+Trailblazer is a bruteforcer for tool-assisted speedruns of Sonic Robo Blast 2 2.2. You give it a movie that already
 works. It loads a savestate, tries changed inputs, looks at what happened, and does that again thousands of times a
 second, until it has found a faster way.
 

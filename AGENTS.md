@@ -1,6 +1,6 @@
-# AGENTS.md - Stardust
+# AGENTS.md - Trailblazer
 
-Stardust searches for faster inputs for tool-assisted speedruns of Sonic Robo Blast 2. README.md says how to
+Trailblazer searches for faster inputs for tool-assisted speedruns of Sonic Robo Blast 2. README.md says how to
 build and use it, and how the searches work.
 
 ## Commits
