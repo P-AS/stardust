@@ -1,4 +1,5 @@
-// Tests of the parts that do not need the game.
+// Tests of the parts that do not need the game: settings files, duplicates, and the memory of
+// `scatter`.
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,13 +10,13 @@
 #include "../src/dedup.h"
 #include "../src/archive.h"
 
-static void *shared(size_t n) {
+static void *shared_memory(size_t n) {
     return mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 }
 
 static dedup_t table(size_t size) {
-    dedup_t d = {size, sizeof(int), shared(size * sizeof(slot_t)), shared(size * sizeof(int)),
-                 shared(4096)};
+    dedup_t d = {size, sizeof(int), shared_memory(size * sizeof(slot_t)),
+                 shared_memory(size * sizeof(int)), shared_memory(4096)};
     return d;
 }
 
@@ -90,53 +91,54 @@ static void unmap(void *p, size_t n) {
 
 static void archive_keeps_the_best(void) {
     archive_t a;
-    archive_init(&a, 64, 1000, 10, shared);
+    archive_init(&a, 64, 1000, 10, shared_memory);
     burst_t root = {.parent = -1}, u = {.seed = 7, .parent = 0};
     a.roots = 1;
     assert(archive_burst(&a, &root) == 0);
     int b = archive_put(&a, 5, 1, 3, &u, 0);
-    assert(b == 1 && a.c->cells == 1 && a.c->listed[3] == 1);
-    assert(archive_put(&a, 5, .5, 3, &u, 0) < 0 && a.c->bursts == 2); // worse: takes no room
+    assert(b == 1 && a.counts->cells == 1 && a.counts->listed[3] == 1);
+    assert(archive_put(&a, 5, .5, 3, &u, 0) < 0 && a.counts->bursts == 2); // worse: takes no room
     u.seed = 8;
-    assert(archive_put(&a, 5, 2, 3, &u, 0) == 2 && a.c->cells == 1 && a.c->listed[3] == 1);
-    assert(a.bursts[a.cells[a.list[3 * PLACE_CAP]].burst].seed == 8);
+    assert(archive_put(&a, 5, 2, 3, &u, 0) == 2 && a.counts->cells == 1 &&
+           a.counts->listed[3] == 1);
+    assert(a.bursts[a.cells[a.by_place[3 * PLACE_CAP]].burst].seed == 8);
 }
 
 static void archive_full(void) {
     archive_t a;
-    archive_init(&a, 1024, 10, 1, shared);
+    archive_init(&a, 1024, 10, 1, shared_memory);
     burst_t u = {.parent = -1};
     for (int i = 1; i <= 10; i++)
         assert(archive_put(&a, i, 0, 0, &u, 0) >= 0);
-    assert(!a.c->full && archive_put(&a, 11, 0, 0, &u, 0) < 0);
-    assert(a.c->full && a.c->cells == 10 && a.c->bursts == 10);
+    assert(!a.counts->full && archive_put(&a, 11, 0, 0, &u, 0) < 0);
+    assert(a.counts->full && a.counts->cells == 10 && a.counts->bursts == 10);
 }
 
 // Every burst's seed is the sum of the steps to it, so a chain that got mixed up shows.
 static void archive_check(const archive_t *a) {
-    for (long i = 0; i < a->c->bursts; i++) {
+    for (long i = 0; i < a->counts->bursts; i++) {
         const burst_t *b = &a->bursts[i];
         assert(b->parent < i);
-        assert(b->seed == (b->parent < 0 ? 0 : a->bursts[b->parent].seed) + b->n);
+        assert(b->seed == (b->parent < 0 ? 0 : a->bursts[b->parent].seed) + b->length);
     }
     long n = 0, listed = 0;
     for (size_t i = 0; i < a->size; i++) {
         const cell_t *c = &a->cells[i];
         if (!c->key) continue;
         n++;
-        assert(c->burst >= 0 && c->burst < a->c->bursts);
+        assert(c->burst >= 0 && c->burst < a->counts->bursts);
         assert(a->bursts[c->burst].check == (uint32_t)c->key);
     }
     for (int p = 0; p < a->places; p++)
-        for (int k = 0; k < a->c->listed[p]; k++, listed++)
-            assert(a->cells[a->list[(size_t)p * PLACE_CAP + k]].place == p);
-    assert(n == a->c->cells && n == listed);
+        for (int k = 0; k < a->counts->listed[p]; k++, listed++)
+            assert(a->cells[a->by_place[(size_t)p * PLACE_CAP + k]].place == p);
+    assert(n == a->counts->cells && n == listed);
 }
 
 static void archive_cleaning(void) { // many processes fill it, then it is cleaned
     enum { PROCS = 8, PLACES = 20 };
     archive_t a;
-    archive_init(&a, 1 << 16, 400000, PLACES, shared);
+    archive_init(&a, 1 << 16, 400000, PLACES, shared_memory);
     burst_t root = {.parent = -1};
     a.roots = 1;
     archive_burst(&a, &root);
@@ -146,10 +148,10 @@ static void archive_cleaning(void) { // many processes fill it, then it is clean
             for (int i = 0; i < 40000; i++) {
                 r = r * 1664525 + 1013904223;
                 int from = (r >> 8) % (i < 10 ? 1 : 1000 * p + i / 4 + 1);
-                if (from >= a.c->bursts || (from && !a.bursts[from].n)) from = 0;
+                if (from >= a.counts->bursts || (from && !a.bursts[from].length)) from = 0;
                 uint64_t key = hash_mix(3, (r >> 5) % 9000) | 1;
-                burst_t u = {.parent = from, .n = 1 + r % 12, .check = (uint32_t)key};
-                u.seed = a.bursts[from].seed + u.n;
+                burst_t u = {.parent = from, .length = 1 + r % 12, .check = (uint32_t)key};
+                u.seed = a.bursts[from].seed + u.length;
                 archive_put(&a, key, (r >> 12) % 1000, key % PLACES, &u, r >> 3);
             }
             _exit(0);
@@ -157,16 +159,16 @@ static void archive_cleaning(void) { // many processes fill it, then it is clean
     while (wait(NULL) > 0) {
     }
     archive_check(&a);
-    long cells = a.c->cells, bursts = a.c->bursts;
+    long cells = a.counts->cells, bursts = a.counts->bursts;
     int keep[2] = {(int)bursts - 1, 0};
     uint64_t seed = a.bursts[keep[0]].seed;
-    archive_clean(&a, 1, keep, 2, shared, unmap);
+    archive_clean(&a, 1, keep, 2, shared_memory, unmap);
     archive_check(&a);
-    assert(a.c->cells == cells && a.c->bursts < bursts && a.bursts[keep[0]].seed == seed);
+    assert(a.counts->cells == cells && a.counts->bursts < bursts && a.bursts[keep[0]].seed == seed);
     assert(keep[1] == 0);
-    archive_clean(&a, .5, keep, 1, shared, unmap);
+    archive_clean(&a, .5, keep, 1, shared_memory, unmap);
     archive_check(&a);
-    assert(a.c->cells > cells * .45 && a.c->cells < cells * .55);
+    assert(a.counts->cells > cells * .45 && a.counts->cells < cells * .55);
     assert(a.bursts[keep[0]].seed == seed);
 }
 

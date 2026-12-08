@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Movies between Chimera projects and the tools' .bin files (5 little-endian int32 a frame:
-forward, side, turn, aim, button bits).
+"""Converts movies between Chimera projects and the .bin files that Stardust uses.
 
-  movie.py from-project run.chimeraProject movie.bin [settings]   also writes the core's settings
-  movie.py to-lines movie.bin lines.txt [first] [count]           Chimera input lines
-  movie.py splice movie.bin start old_end new.bin out.bin         replaces frames start..old_end-1;
-                                                                  what follows moves to fit
+  movie.py from-project run.chimeraProject movie.bin [settings]
+      Takes the movie out of a project. With a third name, also writes the core's settings there.
+
+  movie.py to-lines movie.bin lines.txt [first] [count]
+      Writes the inputs as text, in the form Chimera uses. From frame `first`, `count` frames.
+
+  movie.py splice movie.bin start old_end new.bin out.bin
+      Puts new inputs into a movie: the frames from `start` up to, but not including, `old_end` are
+      replaced by those in new.bin. If there are fewer or more of them, what follows moves to fit.
+
+A .bin file has five numbers for every frame: forward, side, turn, aim, and the buttons (one bit
+each). Each number is a little-endian 32-bit integer.
 """
 import json
 import re
@@ -13,7 +20,7 @@ import struct
 import sys
 import zipfile
 
-LETTERS = "^v<>{}UDJSFNGCRT+-123PEe"  # the core's mnemonics, in its button order
+LETTERS = "^v<>{}UDJSFNGCRT+-123PEe"  # the letter Chimera shows for each button, in the core's order
 LINE = re.compile(r"\|\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),\s*(-?\d+),(.{24})\|")
 
 
@@ -47,25 +54,25 @@ def splice(movie, start, old_end, new):
     return movie[:start] + new + movie[old_end:]
 
 
-def main(a):
-    if len(a) >= 3 and a[0] == "from-project":
-        z = zipfile.ZipFile(a[1])
+def main(args):
+    if len(args) >= 3 and args[0] == "from-project":
+        z = zipfile.ZipFile(args[1])
         project = json.loads(z.read("project.json").decode("utf-8-sig"))
         print("core:", project.get("core", {}).get("version", "unknown"))
         lines = z.read("input.input").decode().splitlines()
-        write_bin(a[2], [parse_line(l) for l in lines if l.startswith("|")])
-        if len(a) > 3:
-            with open(a[3], "w") as f:
+        write_bin(args[2], [parse_line(l) for l in lines if l.startswith("|")])
+        if len(args) > 3:
+            with open(args[3], "w") as f:
                 json.dump(project["settings"], f)
-    elif len(a) >= 3 and a[0] == "to-lines":
-        first = int(a[3]) if len(a) > 3 else 0
-        frames = read_bin(a[1])[first:]
-        if len(a) > 4:
-            frames = frames[: int(a[4])]
-        with open(a[2], "w") as f:
+    elif len(args) >= 3 and args[0] == "to-lines":
+        first = int(args[3]) if len(args) > 3 else 0
+        frames = read_bin(args[1])[first:]
+        if len(args) > 4:
+            frames = frames[: int(args[4])]
+        with open(args[2], "w") as f:
             f.writelines(format_line(fr) + "\n" for fr in frames)
-    elif len(a) == 6 and a[0] == "splice":
-        write_bin(a[5], splice(read_bin(a[1]), int(a[2]), int(a[3]), read_bin(a[4])))
+    elif len(args) == 6 and args[0] == "splice":
+        write_bin(args[5], splice(read_bin(args[1]), int(args[2]), int(args[3]), read_bin(args[4])))
     else:
         sys.exit(__doc__)
 

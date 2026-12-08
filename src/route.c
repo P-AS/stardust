@@ -2,155 +2,192 @@
 //
 //   route <config> [key=value ...]
 //
-// The search is breadth-first in time. All kept states are on the same frame; each one is played
-// `chunk` frames further in many ways, results that round to the same state are merged, the most
-// promising `beam` are kept, and so on. The first step in which someone finishes holds the fastest
-// finish this search can find, so it stops there. The movie's own line is never dropped, so the
-// result cannot be slower than the movie.
+// It goes through the stage in steps of a few frames (`chunk`). Every step does the same:
 //
-// A state's reward is how many frames it is ahead of the movie at the same place on the route, plus
-// something for speed.
+//   1. Take all states kept so far. They are all on the same frame. At first there is only one, the
+//      start of the stage.
+//   2. Play each of them `chunk` frames further, in many random ways. This gives up to `trials`
+//      results, all on the same later frame.
+//   3. Of results that are almost the same, keep only the best.
+//   4. Keep the most promising of the rest. They are called the beam, and `beam` is how many fit.
+//      The next step starts from these.
+//
+// "Promising" means ahead of the movie at the same place, and fast; see reward() in line.h. Keeping
+// thousands of states instead of one matters, because the fastest start is often not the start of
+// the fastest run.
+//
+// As all states are on the same frame, the first step in which one finishes also has the fastest
+// finish, and the search ends there. The movie's own line is never dropped, so the result cannot be
+// slower than the movie.
 #include "line.h"
 
 #define MAX_STEPS 400
 
-// Distances from the line. Each band has its own share of the beam: a false lead far from the line
-// (a missed spring, a cut corner that leads nowhere) cannot push out smaller real ones near it.
+// The beam is divided into bands by distance from the movie's line: up to 20 map units, up to 60
+// and so on. Every band has its own share of the places. Some attempts look far ahead but lead
+// nowhere, such as a missed spring or a corner cut into a dead end. They are usually far from the
+// line, so this way they cannot push out the smaller but real gains near it.
 #define BANDS 5
 static const double BAND[BANDS] = {20, 60, 150, 300, 1e18};
 
+// The settings. README.md explains each of them.
 typedef struct {
     int start, workers, beam, per_parent, batch, rounds;
     long trials;
     double max_dev;
-} opts_t;
+} options_t;
 
+// The result of one attempt. It holds only its own few inputs; the ones before are in its parent.
 typedef struct {
-    int parent; // in the step before
-    int n;      // frames used: less than a chunk only for a finish
-    int isref;
-    float reward, prog, dev;
-    UINT64 digest;
-    input_t in[MAX_CHUNK];
-} cand_t;
+    int parent;      // the state it started from: its number in the beam of the step before
+    int frames;      // inputs it has: a whole chunk, or less if it finished the stage
+    int is_movie;    // 1: the movie's own line
+    float reward;    // how promising it is
+    float line_pos;  // where along the movie's line it is, in frames
+    float line_dist; // how far from the line, in map units
+    UINT64 digest;   // the game's fingerprint of its whole state, to check replays with
+    input_t inputs[MAX_CHUNK];
+} result_t;
 
+// What all workers share.
 typedef struct {
-    volatile long jobs, trials, died, hurt, far;
-    volatile int lock, errors, wins;
-    long dropped;
+    volatile long jobs;            // jobs handed out in this step
+    volatile long trials;          // attempts made in this step
+    volatile long died, hurt, far; // attempts given up, by reason; far: over max_dev from the line
+    volatile int lock;             // 1 while a worker writes the fastest finish
+    volatile int errors;
+    volatile int wins; // attempts that finished
+    long dropped;      // results lost because the table was full
+    // the fastest finish
     double win_score;
     int win_step, win_frames;
-    cand_t win;
-    int step, nbeam[MAX_STEPS + 1];
-    double seed;
-} shared_t;
+    result_t win;
+    int step;                       // the current step, from 0
+    int kept_states[MAX_STEPS + 1]; // how many states were kept, by step
+    double seed;                    // for the random numbers
+} team_t;
 
-static opts_t O;
-static shared_t *G;
-static cand_t *BEAM[MAX_STEPS + 1]; // BEAM[k]: the states kept after k chunks
-static dedup_t D;
+static options_t opt;
+static team_t *team;
+static result_t *beam[MAX_STEPS + 1]; // beam[k]: the states kept after k steps
+static dedup_t results;               // this step's results, without duplicates
 
 // ---- workers -----------------------------------------------------------------------------------
+//
+// A worker is a copy of this program; there is one per processor thread. A step's attempts are
+// divided into jobs. A job gets the game to one kept state, takes a savestate there, and makes
+// `batch` attempts from it.
 
-static void report_finish(const cand_t *o, const pstate_t *s, int frames) {
-    double score = finish_score(s, frames);
-    while (__sync_lock_test_and_set(&G->lock, 1))
+// An attempt finished the stage: keep it if it is the fastest so far.
+static void report_finish(const result_t *result, const player_state_t *state, int frames) {
+    double score = finish_score(state, frames);
+    while (__sync_lock_test_and_set(&team->lock, 1))
         cpu_relax();
-    G->wins++;
-    if (score < G->win_score) {
-        G->win_score = score;
-        G->win = *o;
-        G->win.digest = chimera_state_digest();
-        G->win_step = G->step;
-        G->win_frames = frames;
+    team->wins++;
+    if (score < team->win_score) {
+        team->win_score = score;
+        team->win = *result;
+        team->win.digest = chimera_state_digest();
+        team->win_step = team->step;
+        team->win_frames = frames;
     }
-    __sync_lock_release(&G->lock);
+    __sync_lock_release(&team->lock);
 }
 
-// Plays one chunk from the state the process is in.
-static void trial(cand_t *o, const cand_t *from, int parent, int frames0, int replay) {
+// One attempt: plays a chunk from the state the game is in now, and offers the result for the next
+// beam. `from` is that state, number `parent` in the beam, reached after `frames_before` frames.
+// With `replay` it plays the movie's own inputs instead of a new plan.
+static void attempt(result_t *result, const result_t *from, int parent, int frames_before,
+                    int replay) {
     plan_t plan = new_plan();
-    double prog = from->prog, dev = 0;
-    o->parent = parent;
-    o->isref = replay;
-    o->n = 0;
-    pstate_t s = player_state();
-    for (int k = 0; k < LO.chunk; k++) {
-        int f = frames0 + k;
-        input_t i = replay ? L->ref[f < L->nref ? f : L->nref - 1].in
-                           : plan_input(&plan, &s, from->prog, k);
-        if (!legal(i)) return;
-        step(i);
-        o->in[o->n++] = i;
-        s = player_state();
-        if (s.dead || (s.hurt && !replay)) {
-            __sync_fetch_and_add(s.dead ? &G->died : &G->hurt, 1);
+    double line_pos = from->line_pos, line_dist = 0;
+    result->parent = parent;
+    result->is_movie = replay;
+    result->frames = 0;
+    player_state_t state = player_state();
+    for (int n = 0; n < line_opt.chunk; n++) {
+        int frame = frames_before + n;
+        input_t input = replay
+                            ? guide->line[frame < guide->length ? frame : guide->length - 1].input
+                            : plan_input(&plan, &state, from->line_pos, n);
+        if (!legal(input)) return;
+        play_frame(input);
+        result->inputs[result->frames++] = input;
+        state = player_state();
+        if (state.dead || (state.hurt && !replay)) {
+            __sync_fetch_and_add(state.dead ? &team->died : &team->hurt, 1);
             return;
         }
-        prog = progress(&s, prog, &dev);
-        if (finished(&s, prog)) {
-            report_finish(o, &s, f + 1);
+        line_pos = progress(&state, line_pos, &line_dist);
+        if (finished(&state, line_pos)) {
+            report_finish(result, &state, frame + 1);
             return;
         }
-        if (dev > O.max_dev && !replay) {
-            __sync_fetch_and_add(&G->far, 1);
+        if (line_dist > opt.max_dev && !replay) {
+            __sync_fetch_and_add(&team->far, 1);
             return;
         }
-        if (k < LO.chunk - 1) continue;
-        o->prog = prog;
-        o->dev = dev;
-        o->reward = reward(&s, prog, dev, f + 1);
-        o->digest = chimera_state_digest();
-        // the movie's line gets a key of its own, so nothing can replace it
-        dedup_put(&D, replay ? 2 : state_key(&s), replay ? 1e9 : o->reward, o);
+        if (n < line_opt.chunk - 1) continue;
+        result->line_pos = line_pos;
+        result->line_dist = line_dist;
+        result->reward = reward(&state, line_pos, line_dist, frame + 1);
+        result->digest = chimera_state_digest();
+        // the movie's line gets a key and a reward that nothing else has, so nothing can replace it
+        dedup_put(&results, replay ? 2 : state_key(&state), replay ? 1e9 : result->reward, result);
         return;
     }
 }
 
+// All inputs from the start frame to a kept state: those of its parent, then its own. Returns how
+// many.
 static int path_to(int step, int index, input_t *out) {
     if (!step) return 0;
-    const cand_t *n = &BEAM[step][index];
-    int k = path_to(step - 1, n->parent, out);
-    memcpy(out + k, n->in, n->n * sizeof *out);
-    return k + n->n;
+    const result_t *kept = &beam[step][index];
+    int length = path_to(step - 1, kept->parent, out);
+    memcpy(out + length, kept->inputs, kept->frames * sizeof *out);
+    return length + kept->frames;
 }
 
-static void job(long id, input_t *path, cand_t *o) {
-    int st = G->step, idx = id % G->nbeam[st];
-    const cand_t *from = &BEAM[st][idx];
-    rng_seed((unsigned long long)(G->seed * 1e6) ^ (id * 1000003ULL + st * 7919ULL));
-    int n = path_to(st, idx, path);
-    for (int i = 0; i < n; i++)
-        step(path[i]);
-    if (st && chimera_state_digest() != from->digest) { // the same inputs must give the same state
-        __sync_fetch_and_add(&G->errors, 1);
-        pstate_t s = player_state();
+// Gets to one kept state by playing all its inputs, then makes `batch` attempts from there.
+static void job(long id, input_t *path, result_t *result) {
+    int step = team->step, index = id % team->kept_states[step];
+    const result_t *from = &beam[step][index];
+    random_seed((unsigned long long)(team->seed * 1e6) ^ (id * 1000003ULL + step * 7919ULL));
+    int frames = path_to(step, index, path);
+    for (int i = 0; i < frames; i++)
+        play_frame(path[i]);
+    if (step && chimera_state_digest() != from->digest) { // the same inputs must give the same game
+        __sync_fetch_and_add(&team->errors, 1);
+        player_state_t s = player_state();
         dprintf(2,
                 "MISMATCH step %d state %d parent %d frame %d: %.3f %.3f %.3f mom %.3f %.3f %.3f\n",
-                st, idx, from->parent, g_frame, s.x, s.y, s.z, s.mx, s.my, s.mz);
+                step, index, from->parent, g_frame, s.x, s.y, s.z, s.momx, s.momy, s.momz);
         _exit(3);
     }
     snap_alloc();
     snap_take();
-    for (int t = 0; t < O.batch; t++) {
-        trial(o, from, idx, n, from->isref && id < G->nbeam[st] && t == 0);
+    for (int tries = 0; tries < opt.batch; tries++) {
+        attempt(result, from, index, frames,
+                from->is_movie && id < team->kept_states[step] && tries == 0);
         snap_load();
-        __sync_fetch_and_add(&G->trials, 1);
+        __sync_fetch_and_add(&team->trials, 1);
     }
     _exit(0);
 }
 
-static void worker(long njobs) {
-    input_t *path = shared(sizeof *path * MAX_CHUNK * MAX_STEPS);
-    cand_t *o = shared(sizeof *o);
-    for (long id; (id = __sync_fetch_and_add(&G->jobs, 1)) < njobs;) {
-        pid_t p = fork();
+// Does jobs until none are left. Each runs in a child process, which starts as a copy of the game
+// on the start frame and is thrown away afterwards.
+static void worker(long job_count) {
+    input_t *path = shared_memory(sizeof *path * MAX_CHUNK * MAX_STEPS);
+    result_t *result = shared_memory(sizeof *result);
+    for (long id; (id = __sync_fetch_and_add(&team->jobs, 1)) < job_count;) {
+        pid_t child = fork();
         int status;
-        if (!p) job(id, path, o);
-        waitpid(p, &status, 0);
+        if (!child) job(id, path, result);
+        waitpid(child, &status, 0);
         if (!WIFEXITED(status) || (WEXITSTATUS(status) && WEXITSTATUS(status) != 3)) {
-            __sync_fetch_and_add(&G->errors, 1);
-            dprintf(2, "CRASH step %d job %ld status %x\n", G->step, id, status);
+            __sync_fetch_and_add(&team->errors, 1);
+            dprintf(2, "CRASH step %d job %ld status %x\n", team->step, id, status);
         }
     }
     _exit(0);
@@ -158,95 +195,107 @@ static void worker(long njobs) {
 
 // ---- the search --------------------------------------------------------------------------------
 
+// For sorting: the highest reward first.
 static int by_reward(const void *a, const void *b) {
-    float x = (*(cand_t **)a)->reward, y = (*(cand_t **)b)->reward;
+    float x = (*(result_t **)a)->reward, y = (*(result_t **)b)->reward;
     return (x < y) - (x > y);
 }
 
+// What select_beam() did, for the log.
 typedef struct {
-    int unique, kept[BANDS];
-    float best[BANDS];
+    int unique;        // results without duplicates
+    int kept[BANDS];   // how many were kept, by band
+    float best[BANDS]; // the best reward, by band
 } selection_t;
 
-// The next beam: the movie's line, then the best rewards of every band, then the best of the rest.
-// At most per_parent from one state, but the first steps have few states to start from, and then
-// one may add more, so that the beam can fill.
-static int select_beam(int st, selection_t *sel) {
-    cand_t **v = malloc(D.size * sizeof *v);
-    int *used = calloc(O.beam, sizeof *used), n = 0, k = 0;
-    int most = 2 * O.beam / G->nbeam[st], share = (O.beam - 1) / BANDS;
-    if (most < O.per_parent) most = O.per_parent;
+// Chooses the states the next step starts from: the movie's line, then the best of every band up to
+// its share, then the best of what is left until the beam is full. Returns how many.
+//
+// One parent may only add `per_parent` results, so that the beam does not fill with variations of
+// one state. The first steps have few parents; there each may add more.
+static int select_beam(int step, selection_t *sel) {
+    result_t **sorted = malloc(results.size * sizeof *sorted);
+    int *from_parent = calloc(opt.beam, sizeof *from_parent), count = 0, kept = 0;
+    int parent_limit = 2 * opt.beam / team->kept_states[step], share = (opt.beam - 1) / BANDS;
+    if (parent_limit < opt.per_parent) parent_limit = opt.per_parent;
     memset(sel, 0, sizeof *sel);
-    for (size_t i = 0; i < D.size; i++) {
-        if (!D.slots[i].key) continue;
-        cand_t *c = (cand_t *)(D.items + i * D.item);
-        if (c->isref)
-            BEAM[st + 1][k++] = *c;
+    for (size_t i = 0; i < results.size; i++) {
+        if (!results.slots[i].key) continue;
+        result_t *c = (result_t *)(results.items + i * results.item);
+        if (c->is_movie)
+            beam[step + 1][kept++] = *c;
         else
-            v[n++] = c;
+            sorted[count++] = c;
     }
-    qsort(v, n, sizeof *v, by_reward);
+    qsort(sorted, count, sizeof *sorted, by_reward);
+    // first pass: every band up to its share. Second pass: the best of the rest
     for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < n && k < O.beam; i++) {
-            if (!v[i]) continue;
-            int b = 0;
-            while (v[i]->dev > BAND[b])
-                b++;
-            if ((!pass && sel->kept[b] >= share) || used[v[i]->parent] >= most) continue;
-            if (!sel->kept[b]++) sel->best[b] = v[i]->reward;
-            used[v[i]->parent]++;
-            BEAM[st + 1][k++] = *v[i];
-            v[i] = NULL;
+        for (int i = 0; i < count && kept < opt.beam; i++) {
+            if (!sorted[i]) continue;
+            int band = 0;
+            while (sorted[i]->line_dist > BAND[band])
+                band++;
+            if ((!pass && sel->kept[band] >= share) ||
+                from_parent[sorted[i]->parent] >= parent_limit)
+                continue;
+            if (!sel->kept[band]++) sel->best[band] = sorted[i]->reward;
+            from_parent[sorted[i]->parent]++;
+            beam[step + 1][kept++] = *sorted[i];
+            sorted[i] = NULL;
         }
-    sel->unique = n;
-    free(v);
-    free(used);
-    return k;
+    sel->unique = count;
+    free(sorted);
+    free(from_parent);
+    return kept;
 }
 
+// One round: goes through the stage step by step until a state finishes. Writes the inputs of the
+// fastest finish to `out` and returns how many, or 0 if nothing finished.
 static int search(int round, input_t *out) {
-    memset(&BEAM[0][0], 0, sizeof(cand_t));
-    BEAM[0][0].isref = 1;
-    G->nbeam[0] = 1;
-    G->win_score = 1e9;
-    G->wins = 0;
-    G->seed = now() + round;
-    for (int st = 0; st < MAX_STEPS; st++) {
-        double t0 = now();
-        dedup_clear(&D);
-        G->step = st;
-        G->jobs = G->trials = G->died = G->hurt = G->far = 0;
-        long njobs = (O.trials + O.batch - 1) / O.batch;
-        if (njobs < G->nbeam[st]) njobs = G->nbeam[st];
-        for (int i = 0; i < O.workers; i++)
-            if (!fork()) worker(njobs);
+    memset(&beam[0][0], 0, sizeof(result_t));
+    beam[0][0].is_movie = 1;
+    team->kept_states[0] = 1;
+    team->win_score = 1e9;
+    team->wins = 0;
+    team->seed = now() + round;
+    for (int step = 0; step < MAX_STEPS; step++) {
+        double began = now();
+        dedup_clear(&results);
+        team->step = step;
+        team->jobs = team->trials = team->died = team->hurt = team->far = 0;
+        long job_count = (opt.trials + opt.batch - 1) / opt.batch;
+        if (job_count < team->kept_states[step]) job_count = team->kept_states[step];
+        for (int i = 0; i < opt.workers; i++)
+            if (!fork()) worker(job_count);
         while (wait(NULL) > 0) {
         }
-        if (G->errors) {
-            printf("STOPPED: %d jobs did not reproduce their state or crashed\n", G->errors);
+        if (team->errors) {
+            printf("STOPPED: %d jobs did not reproduce their state or crashed\n", team->errors);
             exit(3);
         }
-        if (G->wins) {
-            printf("  step %d: %d finishes, best after %d frames (%.3f)\n", st, G->wins,
-                   G->win_frames, G->win_score);
-            int n = path_to(G->win_step, G->win.parent, out);
-            memcpy(out + n, G->win.in, G->win.n * sizeof *out);
-            return n + G->win.n;
+        if (team->wins) {
+            printf("  step %d: %d finishes, best after %d frames (%.3f)\n", step, team->wins,
+                   team->win_frames, team->win_score);
+            int n = path_to(team->win_step, team->win.parent, out);
+            memcpy(out + n, team->win.inputs, team->win.frames * sizeof *out);
+            return n + team->win.frames;
         }
-        selection_t sel;
-        double all = G->trials / 100.;
-        G->nbeam[st + 1] = select_beam(st, &sel);
-        printf("  step %d frame %d: %d states kept of %d; ahead (by distance from the line)", st,
-               O.start + (st + 1) * LO.chunk, G->nbeam[st + 1], sel.unique);
-        for (int b = 0; b < BANDS; b++)
-            if (sel.kept[b] && b < BANDS - 1)
-                printf(" <%.0f: %.2f", BAND[b], sel.best[b]);
-            else if (sel.kept[b])
-                printf(" more: %.2f", sel.best[b]);
+        selection_t selected;
+        double percent = team->trials / 100.;
+        team->kept_states[step + 1] = select_beam(step, &selected);
+        printf("  step %d frame %d: %d states kept of %d; ahead (by distance from the line)", step,
+               opt.start + (step + 1) * line_opt.chunk, team->kept_states[step + 1],
+               selected.unique);
+        for (int band = 0; band < BANDS; band++)
+            if (selected.kept[band] && band < BANDS - 1)
+                printf(" <%.0f: %.2f", BAND[band], selected.best[band]);
+            else if (selected.kept[band])
+                printf(" more: %.2f", selected.best[band]);
         printf("; %ld trials, %.0f%% died, %.0f%% hurt, %.0f%% too far, %ld dropped, %.1fs\n",
-               G->trials, G->died / all, G->hurt / all, G->far / all, *D.dropped, now() - t0);
+               team->trials, team->died / percent, team->hurt / percent, team->far / percent,
+               *results.dropped, now() - began);
         fflush(stdout);
-        if (!G->nbeam[st + 1]) return 0;
+        if (!team->kept_states[step + 1]) return 0;
     }
     return 0;
 }
@@ -254,91 +303,98 @@ static int search(int round, input_t *out) {
 int main(int argc, char **argv) {
     snap_reexec(argv);
     setvbuf(stdout, NULL, _IOLBF, 0);
-    config_t c = {0};
-    if (argc < 2 || !cfg_file(&c, argv[1])) {
+    config_t config = {0};
+    if (argc < 2 || !cfg_file(&config, argv[1])) {
         fprintf(stderr, "usage: route <config> [key=value ...]\n");
         return 1;
     }
     for (int i = 2; i < argc; i++)
-        if (!cfg_line(&c, argv[i])) {
+        if (!cfg_line(&config, argv[i])) {
             fprintf(stderr, "not key=value: %s\n", argv[i]);
             return 1;
         }
-    char *work = strdup(cfg_str(&c, "work", "work")), *out;
+    char *work = strdup(cfg_str(&config, "work", "work")), *out;
     int nmovie;
-    input_t *movie = load_movie(cfg_str(&c, "movie", "movie.bin"), &nmovie);
-    if (!(out = realpath(cfg_str(&c, "out", "."), NULL))) {
+    input_t *movie = load_movie(cfg_str(&config, "movie", "movie.bin"), &nmovie);
+    if (!(out = realpath(cfg_str(&config, "out", "."), NULL))) {
         perror("out");
         return 1;
     }
-    O.start = cfg_num(&c, "start", 0);
-    O.workers = cfg_num(&c, "workers", sysconf(_SC_NPROCESSORS_ONLN));
-    O.beam = cfg_num(&c, "beam", 2000);
-    O.per_parent = cfg_num(&c, "per_parent", 20);
-    O.batch = cfg_num(&c, "batch", 200);
-    O.trials = cfg_num(&c, "trials", 400000);
-    O.rounds = cfg_num(&c, "rounds", 1);
-    O.max_dev = cfg_num(&c, "max_dev", 500);
-    line_settings(&c);
-    if (cfg_unknown(&c)) return 1;
-    if (LO.chunk < 1 || LO.chunk > MAX_CHUNK || O.beam < 2 || O.start >= nmovie || O.batch < 1) {
+    opt.start = cfg_num(&config, "start", 0);
+    opt.workers = cfg_num(&config, "workers", sysconf(_SC_NPROCESSORS_ONLN));
+    opt.beam = cfg_num(&config, "beam", 2000);
+    opt.per_parent = cfg_num(&config, "per_parent", 20);
+    opt.batch = cfg_num(&config, "batch", 200);
+    opt.trials = cfg_num(&config, "trials", 400000);
+    opt.rounds = cfg_num(&config, "rounds", 1);
+    opt.max_dev = cfg_num(&config, "max_dev", 500);
+    line_settings(&config);
+    if (cfg_unknown(&config)) return 1;
+    if (line_opt.chunk < 1 || line_opt.chunk > MAX_CHUNK || opt.beam < 2 || opt.start >= nmovie ||
+        opt.batch < 1) {
         fprintf(stderr, "a setting is out of range\n");
         return 1;
     }
 
-    G = shared(sizeof *G);
-    L = shared(sizeof *L);
+    team = shared_memory(sizeof *team);
+    guide = shared_memory(sizeof *guide);
     for (int i = 0; i <= MAX_STEPS; i++)
-        BEAM[i] = shared(sizeof(cand_t) * O.beam);
-    D.size = 1 << 19;
-    D.item = sizeof(cand_t);
-    D.slots = shared(D.size * sizeof(slot_t));
-    D.items = shared(D.size * D.item);
-    D.dropped = &G->dropped;
+        beam[i] = shared_memory(sizeof(result_t) * opt.beam);
+    results.size = 1 << 19;
+    results.item = sizeof(result_t);
+    results.slots = shared_memory(results.size * sizeof(slot_t));
+    results.items = shared_memory(results.size * results.item);
+    results.dropped = &team->dropped;
 
+    // play the movie up to the start frame; all workers begin there
     start_game(work);
-    while (g_frame < O.start)
-        step(movie[g_frame]);
-    headless();
+    while (g_frame < opt.start)
+        play_frame(movie[g_frame]);
+    go_headless();
 
-    input_t *best = shared(sizeof *best * MAX_CHUNK * MAX_STEPS),
-            *got = shared(sizeof *got * MAX_CHUNK * MAX_STEPS);
-    UINT64 *digest = shared(4096);
-    int n = nmovie - O.start;
-    if (LO.goal && LO.goal < n) n = LO.goal;
-    n = record(movie + O.start, n, L->ref, &L->nref, &L->exit_state, digest);
-    if (!n) {
-        printf("the movie does not finish from frame %d\n", O.start);
+    // the movie's line from there to the finish
+    input_t *best = shared_memory(sizeof *best * MAX_CHUNK * MAX_STEPS),
+            *found_inputs = shared_memory(sizeof *found_inputs * MAX_CHUNK * MAX_STEPS);
+    UINT64 *digest = shared_memory(4096);
+    int frames = nmovie - opt.start;
+    if (line_opt.goal && line_opt.goal < frames) frames = line_opt.goal;
+    frames = record_line(movie + opt.start, frames, guide->line, &guide->length, &guide->exit_state,
+                         digest);
+    if (!frames) {
+        printf("the movie does not finish from frame %d\n", opt.start);
         return 1;
     }
-    memcpy(best, movie + O.start, n * sizeof *best);
-    double score = finish_score(&L->exit_state, n);
-    printf("movie: finishes on frame %d (%d frames)\n", O.start + n, n);
+    memcpy(best, movie + opt.start, frames * sizeof *best);
+    double score = finish_score(&guide->exit_state, frames);
+    printf("movie: finishes on frame %d (%d frames)\n", opt.start + frames, frames);
 
-    ref_t *tmp = shared(sizeof *tmp * MAX_REF);
-    volatile int *ntmp = shared(4096);
-    for (int r = 1; r <= O.rounds; r++) {
-        printf("round %d\n", r);
-        int m = search(r, got);
-        pstate_t *end = shared(sizeof *end);
-        int check = m ? record(got, m, tmp, ntmp, end, digest) : 0;
-        if (!m || check != m || *digest != G->win.digest) {
-            printf("round %d: no finish that replays (%d, %d)\n", r, m, check);
+    // every round starts from the best line so far
+    line_frame_t *new_line = shared_memory(sizeof *new_line * MAX_LINE);
+    volatile int *new_length = shared_memory(4096);
+    for (int round = 1; round <= opt.rounds; round++) {
+        printf("round %d\n", round);
+        int found = search(round, found_inputs);
+        // a finish only counts if it comes out the same when played without savestates
+        player_state_t *end = shared_memory(sizeof *end);
+        int replayed =
+            found ? record_line(found_inputs, found, new_line, new_length, end, digest) : 0;
+        if (!found || replayed != found || *digest != team->win.digest) {
+            printf("round %d: no finish that replays (%d, %d)\n", round, found, replayed);
             continue;
         }
-        double sc = finish_score(end, m);
-        printf("round %d: frame %d (%.3f), best so far %d (%.3f)\n", r, O.start + m, sc,
-               O.start + n, score);
-        if (sc < score - 1e-6) { // the next round starts from the new line
-            score = sc, n = m;
-            memcpy(best, got, n * sizeof *best);
-            memcpy(L->ref, tmp, sizeof *tmp * *ntmp);
-            L->nref = *ntmp;
-            if (LO.goal) LO.goal = n; // the same place, on the new line
-            if (!save_inputs(out, best, n)) return 1;
+        double new_score = finish_score(end, found);
+        printf("round %d: frame %d (%.3f), best so far %d (%.3f)\n", round, opt.start + found,
+               new_score, opt.start + frames, score);
+        if (new_score < score - 1e-6) { // the next round starts from the new line
+            score = new_score, frames = found;
+            memcpy(best, found_inputs, frames * sizeof *best);
+            memcpy(guide->line, new_line, sizeof *new_line * *new_length);
+            guide->length = *new_length;
+            if (line_opt.goal) line_opt.goal = frames; // the same place, on the new line
+            if (!save_inputs(out, best, frames)) return 1;
         }
     }
-    printf("result: frame %d (%d frames, %.3f)\n", O.start + n, n, score);
+    printf("result: frame %d (%d frames, %.3f)\n", opt.start + frames, frames, score);
     fflush(stdout);
     _exit(0);
 }

@@ -20,13 +20,33 @@ build and use it, and how the searches work.
   - Tested: make test, and a GFZ3 search from start to capsule
   ```
 
+## Write for people
+
+The readers are people who make TASes. They know frames, savestates, movies and RNG. They may not know search
+algorithms, the insides of an operating system, or this project. Code, comments, settings files, logs and documentation
+must make sense to them, not only to an AI model or to whoever wrote them.
+
+- Explain a term where it is first used, or add it to "Words used here" in README.md. This goes for every word with a
+  special meaning here, such as chunk, beam, reward, burst or slack. Use one word for one thing everywhere.
+- Every setting is in a README.md table that says what it does, in what unit, and what a higher or lower number changes
+  if that is not obvious.
+- Start every source file with what it does and how, in plain words. Number the steps if it has steps.
+- Put a comment above a function that says what it does and returns, unless its name already says it all. Inside, explain
+  why, not what the next line plainly says.
+- Use names that say what something is: `line_dist`, not `dev`; `team`, not `G`. Short names such as `i`, `x` or `dx` are
+  fine inside a few lines.
+- Give numbers a unit: frames, map units, degrees, seconds.
+- Use short, complete sentences, and an example with real numbers where that helps. Don't squeeze comments into notes
+  that only make sense if you already know the answer.
+- When a name changes, change the comments that mention it too.
+
 ## Layout
 
 - `src/route.c`, `src/scatter.c`, `src/boss.c`, `src/play.c`: the tools.
-- `src/line.h`: the movie's line, progress along it and attempts, for `route` and `scatter`. `src/archive.h`:
-  `scatter`'s memory of states.
+- `src/line.h`: the movie's line, how far along it a state is, and what to try next, for `route` and `scatter`.
+  `src/archive.h`: `scatter`'s memory of states.
 - `src/engine.h`: starts the game, plays a frame, reads the player. `src/snap.h`: the savestate.
-  `src/files.h`: the game's file reads during a search. `src/dedup.h`: the table that merges duplicates.
+  `src/files.h`: the game's file reads during a search. `src/dedup.h`: finds duplicates and keeps the best.
   `src/config.h`: settings files.
 - `scripts/core.sh`: asks the SRB2 core's makefiles for flags and objects, and git for its commit.
   `scripts/link.sh`: compiles a tool and links it to the core. `scripts/movie.py`: converts movies.

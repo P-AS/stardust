@@ -1,7 +1,9 @@
-// Plays a movie from power-on, without savestates, and reports what happened: the final check of a
-// result before it goes into Chimera.
+// Plays a movie from power-on, without savestates, and reports when each stage starts and ends and
+// how many inputs are not legal. This is the final check of a result before it goes into Chimera.
 //
 //   play <work> <movie.bin> [first frame to print] [last]
+//
+// With frame numbers, it also prints the player's position and momentum on those frames.
 #include "engine.h"
 
 int main(int argc, char **argv) {
@@ -10,27 +12,28 @@ int main(int argc, char **argv) {
         return 1;
     }
     int n, from = argc > 3 ? atoi(argv[3]) : 1 << 30, to = argc > 4 ? atoi(argv[4]) : 1 << 30;
-    input_t *m = load_movie(argv[2], &n);
+    input_t *movie = load_movie(argv[2], &n);
     start_game(argv[1]);
-    int map = 0, was_exiting = 0, bad = 0;
-    for (int f = 0; f < n; f++) {
-        if (!legal(m[f])) bad++;
-        step(m[f]);
-        pstate_t s = player_state();
+    int map = 0, was_exiting = 0, illegal = 0;
+    for (int frame = 0; frame < n; frame++) {
+        if (!legal(movie[frame])) illegal++;
+        play_frame(movie[frame]);
+        player_state_t state = player_state();
         if (gamestate == GS_LEVEL && gamemap != map && leveltime > 0) {
             map = gamemap;
-            dprintf(1, "frame %d: map %d runs (frame - level time = %d)\n", f + 1, map,
-                    f + 1 - (int)leveltime);
+            dprintf(1, "frame %d: map %d runs (frame - level time = %d)\n", frame + 1, map,
+                    frame + 1 - (int)leveltime);
         }
-        if (s.exiting && !was_exiting)
-            dprintf(1, "frame %d: map %d finished, level time %d\n", f + 1, gamemap,
+        if (state.exiting && !was_exiting)
+            dprintf(1, "frame %d: map %d finished, level time %d\n", frame + 1, gamemap,
                     (int)leveltime);
-        was_exiting = s.exiting;
-        if (f + 1 >= from && f + 1 <= to)
-            dprintf(1, "%d map %d lt %d pos %.2f %.2f %.2f mom %.2f %.2f %.2f flags %x\n", f + 1,
-                    gamemap, (int)leveltime, s.x, s.y, s.z, s.mx, s.my, s.mz, s.flags);
+        was_exiting = state.exiting;
+        if (frame + 1 >= from && frame + 1 <= to)
+            dprintf(1, "%d map %d lt %d pos %.2f %.2f %.2f mom %.2f %.2f %.2f flags %x\n",
+                    frame + 1, gamemap, (int)leveltime, state.x, state.y, state.z, state.momx,
+                    state.momy, state.momz, state.flags);
     }
-    dprintf(1, "%d frames, %d inputs outside the legal circle, digest %016llx\n", n, bad,
+    dprintf(1, "%d frames, %d inputs outside the legal circle, digest %016llx\n", n, illegal,
             (unsigned long long)chimera_state_digest());
-    _exit(bad != 0);
+    _exit(illegal != 0);
 }

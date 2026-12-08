@@ -1,6 +1,7 @@
 #!/bin/bash
 # usage: link.sh <core file from core.sh> <src.c> <output>
-# Compiles a tool as the core compiles itself, and links it to the core's native objects (the core is not changed).
+# Builds one of our tools: compiles it with the core's own options, and links it together with the compiled core.
+# The core itself is not changed. Each --wrap=name sends the game's calls of that function to our __wrap_name().
 set -e
 . "$1"
 SRC=$(realpath "$2"); OUT=$(realpath -m "$3"); mkdir -p "$(dirname "$OUT")"; cd "$CORE/waterbox"

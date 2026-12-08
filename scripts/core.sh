@@ -1,19 +1,21 @@
 #!/bin/bash
 # usage: core.sh <file>
-# Writes what the tools need to know about the SRB2 core as shell variables: its commit, and the compile flags,
-# objects and wrapped symbols from its own makefiles. The file changes only when one of them does.
+# Asks the SRB2 core's makefiles how the core was built, and writes the answers to a file as shell variables:
+# its commit, the compiler options, the compiled files to link with, and the functions that are replaced when linking.
+# link.sh uses them to build our tools the same way. The file changes only when one of the answers does.
 # CORE: a chimera-core-srb2 checkout whose native build exists. MINIBOX: chimera-common-minibox.
 set -e
 : "${CORE:?set CORE to the chimera-core-srb2 checkout}" "${MINIBOX:?set MINIBOX to chimera-common-minibox}"
 unset MAKEFLAGS MFLAGS MAKELEVEL # of the make that runs this
 OUT=$(realpath -m "$1"); mkdir -p "$(dirname "$OUT")"; cd "$CORE/waterbox"
 
-# flags_stamp would write to the core's build folder
+# ask <flags_stamp> <text>: what the core's makefile makes of this text. flags_stamp is set because the makefile
+# would otherwise write to the core's build folder, which we must not change.
 ask() {
   printf 'include native.mk\n$(info %s)\nnone:;@:\n.DEFAULT_GOAL := none\n' "$2" |
     make -s --no-print-directory -f - MINIBOX_DIR="$MINIBOX" "flags_stamp=$1"
 }
-# without the folders, which differ from one miniBox checkout to another
+# One compiler option per line, without the include folders: those differ from one miniBox checkout to another.
 options() { tr -s ' \n' '\n\n' | sed '/^-I/d; /^$/d'; }
 
 CFLAGS=$(ask '' '$(CORE_CFLAGS)')

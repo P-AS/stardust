@@ -1,12 +1,17 @@
-// In-process savestate. After snap_take(), the first write to any page faults and keeps a copy of
-// it; snap_load() copies the changed pages back.
+// A savestate inside the running program. It takes about 0.1 ms to load, so a search can try
+// thousands of inputs a second.
 //
-// Not part of the state: MAP_SHARED memory and the main stack. Anything that must survive
-// snap_load() (random generator, results) has to live in shared memory. Anything in a global that
-// the compiler might keep in a register across snap_load() has to be volatile.
+// How it works: memory is divided into pages (4 KB each on most PCs). snap_take() makes all of the
+// game's memory read-only. The first time the game then writes to a page, the system calls
+// snap_fault(), which keeps a copy of the page as it was and allows the write. snap_load() copies
+// those pages back. A frame only changes a small part of the memory, so little has to be copied.
 //
-// glibc's rseq area is written by the kernel, which cannot take the fault, so it has to be off:
-// call snap_reexec() first in main().
+// Rules for code that uses it:
+// - Loading does not rewind memory from shared_memory(), or the main stack. Whatever has to survive
+//   a load, such as results and the random generator, goes into shared memory.
+// - A global variable that is read after a load has to be volatile if the compiler might keep it in
+//   a register, because a load does not change registers.
+// - Call snap_reexec() first in main().
 #ifndef SNAP_H
 #define SNAP_H
 #include <fcntl.h>
@@ -19,19 +24,20 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#define SNAP_MAX 60000
+#define SNAP_MAX 60000 // most pages that may change between a take and a load
 typedef struct {
-    unsigned long addr[SNAP_MAX];
-    int n;
-    unsigned long lo[4096], hi[4096];
-    int nr;
-    char alt[65536];
+    unsigned long page[SNAP_MAX];       // addresses of the pages changed since snap_take()
+    int changed;                        // how many
+    unsigned long from[4096], to[4096]; // the memory areas the savestate covers
+    int areas;
+    char fault_stack[65536]; // snap_fault() runs on a stack of its own
 } snap_t;
-static snap_t *SN;
-static char *SNP;
+static snap_t *g_snap;
+static char *g_copies;       // the changed pages as they were, in the same order as snap_t.page
 static unsigned long g_page; // 4 KB on x86-64; 4, 16 or 64 KB on aarch64
 
-static void *shared(size_t bytes) {
+// Zeroed memory that all worker processes see, and that loading a savestate does not rewind.
+static void *shared_memory(size_t bytes) {
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE,
                    -1, 0);
     if (p == MAP_FAILED) {
@@ -41,18 +47,22 @@ static void *shared(size_t bytes) {
     return p;
 }
 
+// Prepares the program for savestates. glibc has a small memory area (rseq) that the kernel itself
+// writes to, and the kernel cannot wait for snap_fault(). It can only be turned off when a program
+// starts, so this starts the program again with it off.
 static void snap_reexec(char **argv) {
     if (!getenv("GLIBC_TUNABLES")) {
         setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
         execv("/proc/self/exe", argv);
     }
-    // the heap must not give memory back to the kernel between a take and a load
+    // malloc must not give memory back to the system between a take and a load
     mallopt(M_TRIM_THRESHOLD, -1);
     mallopt(M_MMAP_MAX, 0);
     mallopt(M_TOP_PAD, 4 << 20);
 }
 
-// libc's wrappers write errno, which is in a protected page
+// Calls the kernel directly. The C library's functions also write to `errno`, which may be in a
+// read-only page.
 static long snap_syscall(long n, long a, long b, long c) {
 #if defined(__x86_64__)
     long r;
@@ -68,76 +78,85 @@ static long snap_syscall(long n, long a, long b, long c) {
 #endif
 }
 
-static void snap_fault(int sig, siginfo_t *si, void *u) {
-    (void)sig, (void)u;
-    unsigned long a = (unsigned long)si->si_addr & ~(g_page - 1);
-    int ok = 0;
-    for (int i = 0; i < SN->nr && !ok; i++)
-        ok = a >= SN->lo[i] && a < SN->hi[i];
-    if (!ok || SN->n >= SNAP_MAX) {
-        static const char m[] = "snap: a real fault, or too many pages\n";
-        snap_syscall(SYS_write, 2, (long)m, sizeof m - 1);
+// The system calls this when the game writes to a read-only page: keep a copy, then allow the
+// write. If the address is not in an area the savestate covers, it is a real crash.
+static void snap_fault(int sig, siginfo_t *info, void *context) {
+    (void)sig, (void)context;
+    unsigned long page = (unsigned long)info->si_addr & ~(g_page - 1);
+    int covered = 0;
+    for (int i = 0; i < g_snap->areas && !covered; i++)
+        covered = page >= g_snap->from[i] && page < g_snap->to[i];
+    if (!covered || g_snap->changed >= SNAP_MAX) {
+        static const char message[] = "snap: a real fault, or too many pages\n";
+        snap_syscall(SYS_write, 2, (long)message, sizeof message - 1);
         snap_syscall(SYS_exit_group, 139, 0, 0);
     }
-    volatile unsigned long *d = (volatile unsigned long *)(SNP + SN->n * g_page);
-    const unsigned long *s = (const unsigned long *)a;
-    for (unsigned long i = 0; i < g_page / sizeof *d; i++)
-        d[i] = s[i];
-    SN->addr[SN->n++] = a;
-    snap_syscall(SYS_mprotect, a, g_page, PROT_READ | PROT_WRITE);
+    volatile unsigned long *copy = (volatile unsigned long *)(g_copies + g_snap->changed * g_page);
+    const unsigned long *original = (const unsigned long *)page;
+    for (unsigned long i = 0; i < g_page / sizeof *copy; i++)
+        copy[i] = original[i];
+    g_snap->page[g_snap->changed++] = page;
+    snap_syscall(SYS_mprotect, page, g_page, PROT_READ | PROT_WRITE);
 }
 
-// Once per process, after fork(): the copies are private to it.
+// Makes room for the copies. Call it once in each process, after fork(), so that every worker has
+// its own savestate.
 static void snap_alloc(void) {
-    SN = shared(sizeof *SN);
+    g_snap = shared_memory(sizeof *g_snap);
     g_page = sysconf(_SC_PAGESIZE);
-    SNP = shared(SNAP_MAX * g_page);
+    g_copies = shared_memory(SNAP_MAX * g_page);
 }
 
+// Takes the savestate. There is only one per process.
 static void snap_take(void) {
-    static char buf[1 << 20];
-    int fd = open("/proc/self/maps", O_RDONLY), n = 0, r;
-    while ((r = read(fd, buf + n, sizeof buf - 1 - n)) > 0)
-        n += r;
-    buf[n] = 0;
-    close(fd);
-    SN->n = SN->nr = 0;
-    for (char *p = buf, *e; *p && (e = strchr(p, '\n')); p = e + 1) {
-        unsigned long lo, hi;
-        char pr[8];
-        *e = 0;
-        if (sscanf(p, "%lx-%lx %7s", &lo, &hi, pr) != 3) continue;
-        if (pr[0] == 'r' && pr[1] == 'w' && pr[3] == 'p' && !strstr(p, "[stack]") &&
-            !strstr(p, "[v") && SN->nr < 4096) {
-            SN->lo[SN->nr] = lo;
-            SN->hi[SN->nr++] = hi;
+    static char text[1 << 20];
+    int file = open("/proc/self/maps", O_RDONLY), length = 0, got;
+    while ((got = read(file, text + length, sizeof text - 1 - length)) > 0)
+        length += got;
+    text[length] = 0;
+    close(file);
+    // cover all memory that is private to this process and can be written to, but not the stack
+    g_snap->changed = g_snap->areas = 0;
+    for (char *line = text, *line_end; *line && (line_end = strchr(line, '\n'));
+         line = line_end + 1) {
+        unsigned long from, to;
+        char rights[8];
+        *line_end = 0;
+        if (sscanf(line, "%lx-%lx %7s", &from, &to, rights) != 3) continue;
+        if (rights[0] == 'r' && rights[1] == 'w' && rights[3] == 'p' && !strstr(line, "[stack]") &&
+            !strstr(line, "[v") && g_snap->areas < 4096) {
+            g_snap->from[g_snap->areas] = from;
+            g_snap->to[g_snap->areas++] = to;
         }
     }
-    stack_t ss = {.ss_sp = SN->alt, .ss_size = sizeof SN->alt};
-    sigaltstack(&ss, NULL);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = snap_fault;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigaction(SIGSEGV, &sa, NULL);
-    long bad = 0;
-    for (int i = 0; i < SN->nr; i++)
-        bad |= snap_syscall(SYS_mprotect, SN->lo[i], SN->hi[i] - SN->lo[i], PROT_READ);
-    if (bad || SN->nr < 5) {
+    // have the system call snap_fault() when a read-only page is written to
+    stack_t stack = {.ss_sp = g_snap->fault_stack, .ss_size = sizeof g_snap->fault_stack};
+    sigaltstack(&stack, NULL);
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_sigaction = snap_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &action, NULL);
+    long failed = 0;
+    for (int i = 0; i < g_snap->areas; i++)
+        failed |=
+            snap_syscall(SYS_mprotect, g_snap->from[i], g_snap->to[i] - g_snap->from[i], PROT_READ);
+    if (failed || g_snap->areas < 5) {
         dprintf(2, "snap: take failed\n");
         _exit(4);
     }
 }
 
+// Loads the savestate: puts back every page that changed since snap_take().
 static void snap_load(void) {
-    for (int i = 0; i < SN->n; i++) {
-        void *d = (void *)SN->addr[i];
-        const void *s = SNP + i * g_page;
+    for (int i = 0; i < g_snap->changed; i++) {
+        void *page = (void *)g_snap->page[i];
+        const void *copy = g_copies + i * g_page;
 #ifdef __x86_64__
-        unsigned long c = g_page / 8;
-        __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(c)::"memory");
+        unsigned long count = g_page / 8;
+        __asm__ volatile("rep movsq" : "+D"(page), "+S"(copy), "+c"(count)::"memory");
 #else
-        memcpy(d, s, g_page);
+        memcpy(page, copy, g_page);
         __asm__ volatile("" ::: "memory");
 #endif
     }

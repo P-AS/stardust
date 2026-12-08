@@ -1,359 +1,440 @@
 // Boss search: the fastest way to land every hit on the Egg Mobile (Greenflower 3), then press the
-// egg capsule.
+// button of the egg capsule.
 //
 //   boss <config> [key=value ...]
 //
-// Level k is "k hits landed". Every level starts from the states kept after the hit before and
-// tries plans for the next one. Fast hits are kept, and also some that are a few frames slower
-// (`slack`), because the fastest hit may leave Metal badly placed for the next. With `beat`, states
-// that can no longer press the capsule before that frame are dropped.
+// It searches one hit at a time. Level 1 is the first hit, level 2 the second and so on; the last
+// level is the capsule. Every level does the same:
 //
-// Every level's kept states are saved in `out`; `from` goes on from them, `to` stops after a level.
+//   1. Take the states kept after the hit before.
+//   2. From each, try many random plans for the next hit, for `seconds` seconds.
+//   3. Keep the states right after the fastest hits. They are called the beam, and the next level
+//      starts from them.
 //
-// The boss: a hit makes him safe for about 40 tics. He stands still for 24, then flies about 300
-// units at 80 degrees to the left or right of Metal, side by the random numbers. The plan that
-// works is to land, brake, charge a spindash until he has picked a side, and jump into him.
+// The fastest hit may leave Metal in a bad place for the next one. So hits that come up to `slack`
+// frames later than the fastest are kept too.
+//
+// With `beat`, the frame of a capsule press you want to beat, states that are already too late for
+// that are dropped. After every level the kept states are saved in `out`. `to` stops after a level,
+// and a later search can go on from there with `from`.
+//
+// How the boss behaves: after a hit he cannot be hit again for about 40 frames. He stands still for
+// 24 of them, then flies about 300 map units, at 80 degrees to the left or right of Metal. The
+// game's random numbers decide which side. What works best is to land, brake, charge a spindash
+// until he has picked his side, and jump into him.
 #include <stddef.h>
 #include <sys/wait.h>
 #include "engine.h"
 #include "config.h"
 #include "dedup.h"
 
-#define MAX_INPUT 700
-#define MAX_BEAM 600
+#define MAX_INPUT 700 // longest fight, in frames
+#define MAX_BEAM 600  // most states kept per level
 #define MAX_LEVEL 16
-#define PER_PARENT 10 // results one state may add to a level, the fastest first
+#define PER_PARENT 10 // results that one state may add to a level; the fastest stay
 #define POOL (MAX_BEAM * PER_PARENT)
-#define NEW_LIMIT 64 // frames a plan has to land its hit
-#define NP 16        // numbers in a spindash plan
-#define NGLOBAL 2000 // plans remembered a level
-#define NLOCAL 24    // plans remembered for one state
+#define PLAN_FRAMES 64     // frames a plan has to land its hit
+#define PLAN_NUMBERS 16    // numbers in a spindash plan
+#define MAX_PLANS 2000     // good plans remembered per level, for all workers
+#define MAX_LOCAL_PLANS 24 // good plans remembered for the state a worker is on
 
+// The state right after a hit, stored as all inputs from the start frame to there.
 typedef struct {
-    volatile int ok;
-    int frame, n, parent;
-    uint64_t key;
-    input_t in[MAX_INPUT];
-} cand_t;
+    volatile int ok; // 1: in use and completely written
+    int frame;       // the frame of the hit
+    int count;       // number of inputs
+    int parent;      // the state it came from: its number in the beam of the level before
+    uint64_t key;    // states with the same key count as the same
+    input_t inputs[MAX_INPUT];
+} result_t;
 
+// A spindash plan that landed a hit. See "the spindash plan" below for its numbers.
 typedef struct {
-    double q[NP];
-    int gap;
+    double number[PLAN_NUMBERS];
+    int gap; // frames it took; fewer is better
 } plan_t;
 
 typedef struct {
-    int n;
-    plan_t p[NLOCAL];
-} local_t;
+    int count;
+    plan_t plan[MAX_LOCAL_PLANS];
+} local_plans_t;
 
+// What all workers share.
 typedef struct {
-    volatile int level, stop, best, errors;
-    volatile long trials, hits;
-    volatile int nplan[MAX_LEVEL];
-    int nbeam[MAX_LEVEL], slack[MAX_LEVEL];
-    plan_t plan[MAX_LEVEL][NGLOBAL];
-    cand_t beam[MAX_LEVEL][MAX_BEAM], pool[POOL];
-} shared_t;
+    volatile int level;
+    volatile int stop; // 1: the level's time is up
+    volatile int best; // the frame of this level's fastest hit
+    volatile int errors;
+    volatile long trials, hits; // attempts on this level, and how many landed the hit
+    // good plans found, by level; can be more than are remembered
+    volatile int plans_found[MAX_LEVEL];
+    int kept_states[MAX_LEVEL]; // states kept, by level
+    int slack[MAX_LEVEL];
+    plan_t plan[MAX_LEVEL][MAX_PLANS];
+    result_t beam[MAX_LEVEL][MAX_BEAM]; // the states kept, by level
+    result_t pool[POOL];                // this level's results; select_beam() chooses from them
+} team_t;
 
+// The settings. README.md explains each of them.
 static struct {
-    int start, workers, beam, hits, from, to, beat, gap, wait;
-    double seconds[MAX_LEVEL], cap_x, cap_y, q_pos, q_mom, reuse_local, reuse_global;
-} O;
-static shared_t *G;
-static local_t *L; // good plans for the state this worker is on
-static int LAST;   // the capsule's level
+    int start, workers, beam, hits, from, to, beat, gap, capsule_wait;
+    double seconds[MAX_LEVEL], cap_x, cap_y, round_position, round_momentum, reuse_local,
+        reuse_global;
+} opt;
+static team_t *team;
+static local_plans_t *local_plans; // good plans for the state this worker is on
+static int CAPSULE;                // the capsule's level
 
+// The Egg Mobile, found in the game's list of objects.
 static mobj_t *boss(void) {
     for (thinker_t *th = thlist[THINK_MOBJ].next; th && th != &thlist[THINK_MOBJ]; th = th->next)
         if (!th->removing && ((mobj_t *)th)->type == MT_EGGMOBILE) return (mobj_t *)th;
     return NULL;
 }
 
+// Too late to be kept on this level, so the attempt can stop.
 static int late(void) {
-    return g_frame > G->best + G->slack[G->level];
+    return g_frame > team->best + team->slack[team->level];
 }
 
 // ---- steering ----------------------------------------------------------------------------------
 
+// How Metal can move on this frame.
 typedef struct {
-    pstate_t p;
-    double top, thrust; // normal top speed; speed a full push adds this frame
-    int speed;
+    player_state_t now;
+    double top;    // his normal top speed, units per frame
+    double thrust; // the speed that holding the stick all the way adds on this frame
+    int speed;     // his speed as the game counts it, in whole units
 } move_t;
 
+// The same calculation as in the game's P_3dMovement(): pushing does less while spinning and in the
+// air.
 static move_t movement(void) {
-    move_t m = {.p = player_state()};
-    player_t *p = &players[consoleplayer];
-    m.speed = p->speed >> 16;
-    m.top = FX(p->normalspeed);
-    m.p.ground = p->mo->z <= p->mo->floorz;
-    int t = 50 * 5 * (96 + m.speed * 40); // Metal's thrustfactor 5, accelstart 96, acceleration 40
-    if (m.p.flags & PF_SPINNING)
-        t = m.p.ground ? t >> 4 : t >> 3;
-    else if (!m.p.ground)
-        t >>= 2;
-    m.thrust = t / 65536.0;
+    move_t m = {.now = player_state()};
+    player_t *player = &players[consoleplayer];
+    m.speed = player->speed >> 16;
+    m.top = UNITS(player->normalspeed);
+    m.now.ground = player->mo->z <= player->mo->floorz;
+    // Metal's thrustfactor 5, accelstart 96 and acceleration 40, from his S_SKIN
+    int thrust = 50 * 5 * (96 + m.speed * 40);
+    if (m.now.flags & PF_SPINNING)
+        thrust = m.now.ground ? thrust >> 4 : thrust >> 3;
+    else if (!m.now.ground)
+        thrust >>= 2;
+    m.thrust = thrust / 65536.0;
     return m;
 }
 
-// The push direction that gives the most speed toward `dir` next frame; `keep` also values speed
-// in any direction.
-static double steer(const move_t *m, double dir, double keep) {
+// Which way to push to get the most speed toward `dir` on the next frame? Tries 72 directions. With
+// `keep` above 0, speed in any other direction is worth something too. Angles are in radians.
+static double steer(const move_t *metal, double dir, double keep) {
     double best = -1e9, push = dir;
     for (int i = 0; i < 72; i++) {
-        double th = dir + i * M_PI / 36;
-        double x = m->p.mx + m->thrust * cos(th), y = m->p.my + m->thrust * sin(th),
-               n = hypot(x, y);
-        double cap = m->p.v > m->top ? m->p.v : m->top;
-        if (n > m->top && n > cap) x *= cap / n, y *= cap / n;
-        double q = x * cos(dir) + y * sin(dir) + keep * hypot(x, y);
-        if (q > best) best = q, push = th;
+        double angle = dir + i * M_PI / 36;
+        double x = metal->now.momx + metal->thrust * cos(angle),
+               y = metal->now.momy + metal->thrust * sin(angle), speed = hypot(x, y);
+        double limit = metal->now.speed > metal->top ? metal->now.speed : metal->top;
+        if (speed > metal->top && speed > limit) x *= limit / speed, y *= limit / speed;
+        double value = x * cos(dir) + y * sin(dir) + keep * hypot(x, y);
+        if (value > best) best = value, push = angle;
     }
     return push;
 }
 
-static input_t push(const move_t *m, double fw, double dir, int jump, int spin) {
-    int a = (int)floor(dir / (2 * M_PI) * 65536 + .5) & 65535;
-    input_t i = {fw < 0    ? 0
-                 : fw > 50 ? 50
-                           : (int)(fw + .5),
-                 0, (short)(m->p.ang - a), 0, (jump ? B_JUMP : 0) | (spin ? B_SPIN : 0)};
-    return i;
+// The input that pushes toward `dir`. `forward` is how hard, 0 to 50.
+static input_t push(const move_t *metal, double forward, double dir, int jump, int spin) {
+    int angle = (int)floor(dir / (2 * M_PI) * 65536 + .5) & 65535;
+    input_t input = {forward < 0    ? 0
+                     : forward > 50 ? 50
+                                    : (int)(forward + .5),
+                     0, (short)(metal->now.angle - angle), 0,
+                     (jump ? B_JUMP : 0) | (spin ? B_SPIN : 0)};
+    return input;
 }
 
-// Push so that the momentum becomes (vx, vy).
-static input_t push_to(const move_t *m, double vx, double vy, int jump) {
-    double dx = vx - m->p.mx, dy = vy - m->p.my;
-    return push(m, 50 * hypot(dx, dy) / (m->thrust + 1e-6), atan2(dy, dx), jump, 0);
+// The input that brings the momentum as close as possible to (vx, vy).
+static input_t push_to(const move_t *metal, double vx, double vy, int jump) {
+    double dx = vx - metal->now.momx, dy = vy - metal->now.momy;
+    return push(metal, 50 * hypot(dx, dy) / (metal->thrust + 1e-6), atan2(dy, dx), jump, 0);
 }
 
-// Plays the input. 1: that landed a hit. 0: go on. -1: give up.
-static int advance(cand_t *o, input_t i) {
-    int hp = boss()->health;
-    if (o->n >= MAX_INPUT) return -1;
-    step(i);
-    o->in[o->n++] = i;
-    mobj_t *b = boss();
-    if (!b || !players[consoleplayer].mo) return -1;
-    if (b->health < hp) return 1;
-    if (late() || (G->level > 1 && players[consoleplayer].powers[pw_flashing])) return -1;
+// Plays one input and adds it to the result. Returns 1 if it landed a hit, 0 to go on, -1 to give
+// up.
+static int advance(result_t *result, input_t input) {
+    int health = boss()->health;
+    if (result->count >= MAX_INPUT) return -1;
+    play_frame(input);
+    result->inputs[result->count++] = input;
+    mobj_t *egg = boss();
+    if (!egg || !players[consoleplayer].mo) return -1;
+    if (egg->health < health) return 1;
+    if (late() || (team->level > 1 && players[consoleplayer].powers[pw_flashing])) return -1;
     return 0;
 }
 
 // ---- plans -------------------------------------------------------------------------------------
+//
+// A plan is one random idea for landing the next hit. Each plan_...() function makes one up, plays
+// it, and returns 1 if it landed. In them, `t` counts the frames since the plan began.
 
+// When to press Jump: up to four presses, each with its first frame and how long it is held.
 typedef struct {
-    int n, at[4], hold[4];
+    int count, at[4], hold[4];
 } taps_t;
-static void tap(taps_t *t, int at, int hold) {
-    if (t->n < 4) t->at[t->n] = at, t->hold[t->n++] = hold;
+// Adds a press.
+static void tap(taps_t *taps, int at, int hold) {
+    if (taps->count < 4) taps->at[taps->count] = at, taps->hold[taps->count++] = hold;
 }
-static int tapped(const taps_t *t, int k) {
-    for (int i = 0; i < t->n; i++)
-        if (k >= t->at[i] && k < t->at[i] + t->hold[i]) return 1;
+// Is Jump pressed on frame k?
+static int tapped(const taps_t *taps, int k) {
+    for (int i = 0; i < taps->count; i++)
+        if (k >= taps->at[i] && k < taps->at[i] + taps->hold[i]) return 1;
     return 0;
 }
 
-// The first hit: charge, run at him, jump.
-static int plan_open(cand_t *o) {
-    int charge = irand(0, 14), bend = irand(5, 40);
-    taps_t j = {0};
-    if (rnd() % 5) {
-        tap(&j, charge + irand(0, 6), irand(1, 12));
-        if (rnd() % 3) tap(&j, j.at[0] + j.hold[0] + irand(1, 6), irand(1, 40));
+// The first hit: charge a spindash, run at him, jump. He is already moving, so it aims a little
+// ahead of him (`lead`).
+static int plan_open(result_t *result) {
+    int charge = random_int(0, 14), bend = random_int(5, 40);
+    taps_t jumps = {0};
+    if (random_bits() % 5) {
+        tap(&jumps, charge + random_int(0, 6), random_int(1, 12));
+        if (random_bits() % 3)
+            tap(&jumps, jumps.at[0] + jumps.hold[0] + random_int(1, 6), random_int(1, 40));
     }
-    tap(&j, irand(30, 52), irand(1, 14));
-    double off = uniform(-.15, .15), lead = uniform(0, 14), ox = uniform(-40, 40),
-           oy = uniform(-40, 40);
+    tap(&jumps, random_int(30, 52), random_int(1, 14));
+    double bend_angle = random_between(-.15, .15), lead = random_between(0, 14),
+           offset_x = random_between(-40, 40), offset_y = random_between(-40, 40);
     for (int t = 0; t < 56; t++) {
-        mobj_t *b = boss();
-        if (!b) return 0;
-        move_t m = movement();
-        double dir = atan2(FX(b->y) + oy + 2.8 * lead - m.p.y, FX(b->x) + ox - 2.8 * lead - m.p.x);
-        if (t < bend) dir += off;
-        int r = advance(o, t < charge ? push(&m, 0, dir, tapped(&j, t), 1)
-                                      : push(&m, 50, steer(&m, dir, .5), tapped(&j, t), 0));
-        if (r) return r > 0;
+        mobj_t *egg = boss();
+        if (!egg) return 0;
+        move_t metal = movement();
+        double dir = atan2(UNITS(egg->y) + offset_y + 2.8 * lead - metal.now.y,
+                           UNITS(egg->x) + offset_x - 2.8 * lead - metal.now.x);
+        if (t < bend) dir += bend_angle;
+        int landed = advance(
+            result, t < charge ? push(&metal, 0, dir, tapped(&jumps, t), 1)
+                               : push(&metal, 50, steer(&metal, dir, .5), tapped(&jumps, t), 0));
+        if (landed) return landed > 0;
     }
     return 0;
 }
 
-// Run around and come back at him, without a spindash.
-static int plan_run(cand_t *o) {
-    mobj_t *b = boss();
-    if (!b) return 0;
-    move_t m = movement();
-    double q = (rnd() & 1) ? atan2(m.p.my, m.p.mx) + uniform(-1.2, 1.2) : uniform(0, 2 * M_PI);
-    double r = uniform(0, 700), wx = FX(b->x) + r * cos(q), wy = FX(b->y) + r * sin(q);
-    int back = irand(16, 24), coast = irand(0, 14), hit = irand(39, 42),
-        side = (rnd() & 1) ? 1 : -1;
-    int hold = rnd() % 4 ? 0 : irand(1, 12), up = irand(22, 39);
-    double keep = uniform(0, 1), fw0 = rnd() % 4 ? 50 : irand(0, 50);
-    double ox = uniform(-48, 48), oy = uniform(-48, 48);
-    taps_t j = {0};
-    if (hold) tap(&j, 0, hold);
-    if (rnd() % 4 == 0) tap(&j, irand(hold + 1, 20), irand(1, 10));
-    tap(&j, up, irand(1, 12));
-    if (rnd() % 3 == 0) tap(&j, up + j.hold[j.n - 1] + irand(1, 3), irand(1, 20));
-    for (int t = 0; t < NEW_LIMIT; t++) {
-        if (!(b = boss())) return 0;
-        m = movement();
-        input_t i;
+// Another way to land the later hits, without a spindash: run on for a while (`coast`), then past a
+// random point near him, then turn back (on frame `back`) to be where he will be when he can be
+// hit.
+static int plan_run(result_t *result) {
+    mobj_t *egg = boss();
+    if (!egg) return 0;
+    move_t metal = movement();
+    double angle = (random_bits() & 1)
+                       ? atan2(metal.now.momy, metal.now.momx) + random_between(-1.2, 1.2)
+                       : random_between(0, 2 * M_PI);
+    double distance = random_between(0, 700), point_x = UNITS(egg->x) + distance * cos(angle),
+           point_y = UNITS(egg->y) + distance * sin(angle);
+    int back = random_int(16, 24), coast = random_int(0, 14), hit = random_int(39, 42),
+        side = (random_bits() & 1) ? 1 : -1;
+    int hold = random_bits() % 4 ? 0 : random_int(1, 12), jump_at = random_int(22, 39);
+    double keep = random_between(0, 1), coast_push = random_bits() % 4 ? 50 : random_int(0, 50);
+    double offset_x = random_between(-48, 48), offset_y = random_between(-48, 48);
+    taps_t jumps = {0};
+    if (hold) tap(&jumps, 0, hold);
+    if (random_bits() % 4 == 0) tap(&jumps, random_int(hold + 1, 20), random_int(1, 10));
+    tap(&jumps, jump_at, random_int(1, 12));
+    if (random_bits() % 3 == 0)
+        tap(&jumps, jump_at + jumps.hold[jumps.count - 1] + random_int(1, 3), random_int(1, 20));
+    for (int t = 0; t < PLAN_FRAMES; t++) {
+        if (!(egg = boss())) return 0;
+        metal = movement();
+        input_t input;
         if (t < coast)
-            i = push(&m, fw0, steer(&m, atan2(m.p.my, m.p.mx), .5), tapped(&j, t), 0);
+            input =
+                push(&metal, coast_push, steer(&metal, atan2(metal.now.momy, metal.now.momx), .5),
+                     tapped(&jumps, t), 0);
         else if (t < back)
-            i = push(&m, 50, steer(&m, atan2(wy - m.p.y, wx - m.p.x), keep), tapped(&j, t), 0);
+            input = push(&metal, 50,
+                         steer(&metal, atan2(point_y - metal.now.y, point_x - metal.now.x), keep),
+                         tapped(&jumps, t), 0);
         else { // be where he will stop, when he can be hit again
-            double x = FX(b->x), y = FX(b->y);
+            double x = UNITS(egg->x), y = UNITS(egg->y);
             int left = hit - t < 1 ? 1 : hit - t, fly = 40 - t < 0 ? 0 : 40 - t;
-            if (b->momx || b->momy)
-                x += FX(b->momx) * fly, y += FX(b->momy) * fly;
+            if (egg->momx || egg->momy)
+                x += UNITS(egg->momx) * fly, y += UNITS(egg->momy) * fly;
             else if (t < 25) {
-                double a = atan2(m.p.y - y, m.p.x - x) + side * 80 * M_PI / 180;
+                double a = atan2(metal.now.y - y, metal.now.x - x) + side * 80 * M_PI / 180;
                 x += 300 * cos(a), y += 300 * sin(a);
             }
-            x += ox - m.p.x, y += oy - m.p.y;
+            x += offset_x - metal.now.x, y += offset_y - metal.now.y;
             if (hypot(x, y) / left > 30)
-                i = push(&m, 50, steer(&m, atan2(y, x), keep), tapped(&j, t), 0);
+                input = push(&metal, 50, steer(&metal, atan2(y, x), keep), tapped(&jumps, t), 0);
             else
-                i = push_to(&m, x / left, y / left, tapped(&j, t));
+                input = push_to(&metal, x / left, y / left, tapped(&jumps, t));
         }
-        int res = advance(o, i);
-        if (res) return res > 0;
+        int landed = advance(result, input);
+        if (landed) return landed > 0;
     }
     return 0;
 }
 
-// The spindash plan's numbers.
+// ---- the spindash plan -------------------------------------------------------------------------
+//
+// Most hits come from this plan: land, brake, charge a spindash until he has picked his side, then
+// release it and jump into him. 16 numbers describe one such plan. Frames count from the hit
+// before.
 enum {
-    RELEASE,
-    AIR_TURN,
-    OFF_X,
-    OFF_Y,
-    KEEP,
-    AIR_TIME,
-    HOLD0,
-    JUMP,
-    HOLD,
-    AGAIN,
-    SPARE,
-    HIT,
-    FW_HOLD2,
-    SPARE2,
-    BRAKE_TURN,
-    SPARE3
+    RELEASE,  // frame to release the spindash
+    AIR_TURN, // until AIR_TIME: push this far off straight back, in radians
+    OFFSET_X, // aim this far beside his middle, in map units
+    OFFSET_Y,
+    KEEP,          // how much speed in other directions is worth, see steer()
+    AIR_TIME,      // frame to start braking
+    HOLD_FIRST,    // keep Jump held this long after the hit before
+    JUMP,          // frames from the release to the jump
+    HOLD,          // how long that jump is held
+    AGAIN,         // frames until Jump is pressed a second time
+    SPARE,         // not used
+    HIT,           // frame to reach him on
+    PUSH_OR_HOLD2, // how hard to push until AIR_TIME, and also how long the second Jump is held
+    SPARE2,        // not used
+    BRAKE_TURN,    // brake this far off straight back; 1 is 0.8 radians
+    SPARE3         // not used
 };
-static const double LO[NP] = {22, -3.2, -50, -50, 0, 0, 0, 1, 1, 1, 0, 36, 0, 0, -1, 0},
-                    HI[NP] = {42, 3.2, 50, 50, 1, 14, 9, 14, 12, 8, 24, 46, 50, 1, 1, 1};
+// The lowest and highest value of each number.
+static const double LOWEST[PLAN_NUMBERS] = {
+    [RELEASE] = 22,      [AIR_TURN] = -3.2, [OFFSET_X] = -50,  [OFFSET_Y] = -50,
+    [KEEP] = 0,          [AIR_TIME] = 0,    [HOLD_FIRST] = 0,  [JUMP] = 1,
+    [HOLD] = 1,          [AGAIN] = 1,       [SPARE] = 0,       [HIT] = 36,
+    [PUSH_OR_HOLD2] = 0, [SPARE2] = 0,      [BRAKE_TURN] = -1, [SPARE3] = 0,
+};
+static const double HIGHEST[PLAN_NUMBERS] = {
+    [RELEASE] = 42,       [AIR_TURN] = 3.2, [OFFSET_X] = 50,  [OFFSET_Y] = 50,
+    [KEEP] = 1,           [AIR_TIME] = 14,  [HOLD_FIRST] = 9, [JUMP] = 14,
+    [HOLD] = 12,          [AGAIN] = 8,      [SPARE] = 24,     [HIT] = 46,
+    [PUSH_OR_HOLD2] = 50, [SPARE2] = 1,     [BRAKE_TURN] = 1, [SPARE3] = 1,
+};
 
-static void random_plan(double *q) {
-    for (int i = 0; i < NP; i++)
-        q[i] = uniform(LO[i], HI[i]);
-    if (rnd() % 3) q[AIR_TURN] = uniform(-.6, .6);
-    if (rnd() % 3) q[HOLD0] = 0;
-    if (rnd() % 2) q[FW_HOLD2] = 0;
-    if (rnd() % 2) q[FW_HOLD2] = 50;
-    if (rnd() % 2) q[BRAKE_TURN] = 0;
+// A completely new plan. Some numbers get a simple value more often, because that often works.
+static void random_plan(double *plan) {
+    for (int i = 0; i < PLAN_NUMBERS; i++)
+        plan[i] = random_between(LOWEST[i], HIGHEST[i]);
+    if (random_bits() % 3) plan[AIR_TURN] = random_between(-.6, .6);
+    if (random_bits() % 3) plan[HOLD_FIRST] = 0;
+    if (random_bits() % 2) plan[PUSH_OR_HOLD2] = 0;
+    if (random_bits() % 2) plan[PUSH_OR_HOLD2] = 50;
+    if (random_bits() % 2) plan[BRAKE_TURN] = 0;
 }
 
-static void change_plan(double *q) {
-    double size = rnd() % 3 == 0 ? .3 : (rnd() & 1) ? .08 : .02;
-    for (int k = 1 + rnd() % 3; k; k--) {
-        int i = rnd() % NP;
-        q[i] = rnd() % 8 ? q[i] + uniform(-size, size) * (HI[i] - LO[i]) : uniform(LO[i], HI[i]);
-        q[i] = q[i] < LO[i] ? LO[i] : q[i] > HI[i] ? HI[i] : q[i];
+// Changes one to three numbers of a plan, mostly by a little.
+static void change_plan(double *plan) {
+    double size = random_bits() % 3 == 0 ? .3 : (random_bits() & 1) ? .08 : .02;
+    for (int changes = 1 + random_bits() % 3; changes; changes--) {
+        int i = random_bits() % PLAN_NUMBERS;
+        plan[i] = random_bits() % 8
+                      ? plan[i] + random_between(-size, size) * (HIGHEST[i] - LOWEST[i])
+                      : random_between(LOWEST[i], HIGHEST[i]);
+        plan[i] = plan[i] < LOWEST[i] ? LOWEST[i] : plan[i] > HIGHEST[i] ? HIGHEST[i] : plan[i];
     }
 }
 
-// Mostly new plans: changing good ones too often fills the beam with copies of one fight.
-static void pick_plan(double *q) {
-    int n = G->nplan[G->level] < NGLOBAL ? G->nplan[G->level] : NGLOBAL;
-    double r = uniform(0, 1);
-    if (L->n && r < O.reuse_local)
-        memcpy(q, L->p[rnd() % L->n].q, sizeof LO);
-    else if (n > 50 && r < O.reuse_local + O.reuse_global)
-        memcpy(q, G->plan[G->level][rnd() % n].q, sizeof LO);
+// Chooses the plan to try: a changed copy of one that worked from this state (`reuse_local`) or
+// from any state on this level (`reuse_global`), otherwise a new one. Most should be new: changing
+// good ones too often fills the beam with copies of one fight.
+static void pick_plan(double *plan) {
+    int known =
+        team->plans_found[team->level] < MAX_PLANS ? team->plans_found[team->level] : MAX_PLANS;
+    double choice = random_between(0, 1);
+    if (local_plans->count && choice < opt.reuse_local)
+        memcpy(plan, local_plans->plan[random_bits() % local_plans->count].number, sizeof LOWEST);
+    else if (known > 50 && choice < opt.reuse_local + opt.reuse_global)
+        memcpy(plan, team->plan[team->level][random_bits() % known].number, sizeof LOWEST);
     else {
-        random_plan(q);
+        random_plan(plan);
         return;
     }
-    change_plan(q);
+    change_plan(plan);
 }
 
-static void remember_plan(const double *q, int gap) {
-    int i = __sync_fetch_and_add(&G->nplan[G->level], 1), w = 0;
-    plan_t *g = &G->plan[G->level][i < NGLOBAL ? i : (int)(rnd() % NGLOBAL)];
-    memcpy(g->q, q, sizeof LO);
-    g->gap = gap;
-    if (L->n < NLOCAL)
-        w = L->n++;
+// Remembers a plan that landed its hit after `gap` frames, for all workers and for this state.
+static void remember_plan(const double *plan, int gap) {
+    int number = __sync_fetch_and_add(&team->plans_found[team->level], 1), worst = 0;
+    plan_t *slot =
+        &team->plan[team->level][number < MAX_PLANS ? number : (int)(random_bits() % MAX_PLANS)];
+    memcpy(slot->number, plan, sizeof LOWEST);
+    slot->gap = gap;
+    if (local_plans->count < MAX_LOCAL_PLANS)
+        worst = local_plans->count++;
     else {
-        for (int k = 1; k < NLOCAL; k++)
-            if (L->p[k].gap > L->p[w].gap) w = k;
-        if (L->p[w].gap < gap) return;
-        if (L->p[w].gap == gap) w = rnd() % NLOCAL;
+        for (int k = 1; k < MAX_LOCAL_PLANS; k++)
+            if (local_plans->plan[k].gap > local_plans->plan[worst].gap) worst = k;
+        if (local_plans->plan[worst].gap < gap) return;
+        if (local_plans->plan[worst].gap == gap) worst = random_bits() % MAX_LOCAL_PLANS;
     }
-    memcpy(L->p[w].q, q, sizeof LO);
-    L->p[w].gap = gap;
+    memcpy(local_plans->plan[worst].number, plan, sizeof LOWEST);
+    local_plans->plan[worst].gap = gap;
 }
 
-// Land, brake, spindash once he has picked his side, jump into him.
-static int plan_spindash(cand_t *o) {
-    double q[NP];
-    pick_plan(q);
-    int release = q[RELEASE], air = q[AIR_TIME], hold0 = q[HOLD0], hit = q[HIT], f0 = g_frame;
+// Makes up a spindash plan, as described above, and plays it.
+static int plan_spindash(result_t *result) {
+    double plan[PLAN_NUMBERS];
+    pick_plan(plan);
+    int release = plan[RELEASE], air_time = plan[AIR_TIME], hold_first = plan[HOLD_FIRST],
+        hit = plan[HIT], began = g_frame;
     int charging = 0;
-    taps_t j = {0};
-    tap(&j, release + (int)q[JUMP], q[HOLD]);
-    tap(&j, j.at[0] + j.hold[0] + (int)q[AGAIN], q[FW_HOLD2]);
-    move_t m = movement();
-    double back = atan2(-m.p.my, -m.p.mx);
-    for (int t = 0; t < NEW_LIMIT; t++) {
-        mobj_t *b = boss();
-        if (!b) return 0;
-        m = movement();
-        int fly = 40 - t < 0 ? 0 : 40 - t, jump = t < hold0;
-        double x = FX(b->x) + FX(b->momx) * fly + q[OFF_X] - m.p.x;
-        double y = FX(b->y) + FX(b->momy) * fly + q[OFF_Y] - m.p.y, to = atan2(y, x);
-        input_t i;
+    taps_t jumps = {0};
+    tap(&jumps, release + (int)plan[JUMP], plan[HOLD]);
+    tap(&jumps, jumps.at[0] + jumps.hold[0] + (int)plan[AGAIN], plan[PUSH_OR_HOLD2]);
+    move_t metal = movement();
+    double back = atan2(-metal.now.momy, -metal.now.momx);
+    for (int t = 0; t < PLAN_FRAMES; t++) {
+        mobj_t *egg = boss();
+        if (!egg) return 0;
+        metal = movement();
+        int fly = 40 - t < 0 ? 0 : 40 - t, jump = t < hold_first;
+        double x = UNITS(egg->x) + UNITS(egg->momx) * fly + plan[OFFSET_X] - metal.now.x;
+        double y = UNITS(egg->y) + UNITS(egg->momy) * fly + plan[OFFSET_Y] - metal.now.y,
+               toward = atan2(y, x);
+        input_t input;
         if (t < release) {
-            if (charging || (m.p.ground && m.speed < 5)) {
+            if (charging || (metal.now.ground && metal.speed < 5)) {
                 charging = 1;
-                i = push(&m, 0, to, jump, 1);
-            } else if (t < air)
-                i = push(&m, q[FW_HOLD2], back + q[AIR_TURN], jump, 0);
+                input = push(&metal, 0, toward, jump, 1);
+            } else if (t < air_time)
+                input = push(&metal, plan[PUSH_OR_HOLD2], back + plan[AIR_TURN], jump, 0);
             else
-                i = push(&m, m.p.ground && m.p.v < 6 ? 50 * m.p.v / 6 : 50,
-                         atan2(-m.p.my, -m.p.mx) + q[BRAKE_TURN] * .8, jump, 0);
+                input = push(
+                    &metal, metal.now.ground && metal.now.speed < 6 ? 50 * metal.now.speed / 6 : 50,
+                    atan2(-metal.now.momy, -metal.now.momx) + plan[BRAKE_TURN] * .8, jump, 0);
         } else {
             int left = hit - t < 1 ? 1 : hit - t;
-            jump |= tapped(&j, t);
-            if (hypot(x, y) / left > m.p.v * .9)
-                i = push(&m, 50, steer(&m, to, q[KEEP]), jump, 0);
+            jump |= tapped(&jumps, t);
+            if (hypot(x, y) / left > metal.now.speed * .9)
+                input = push(&metal, 50, steer(&metal, toward, plan[KEEP]), jump, 0);
             else
-                i = push_to(&m, x / left, y / left, jump);
+                input = push_to(&metal, x / left, y / left, jump);
         }
-        int r = advance(o, i);
-        if (r > 0) remember_plan(q, g_frame - f0);
-        if (r) return r > 0;
+        int landed = advance(result, input);
+        if (landed > 0) remember_plan(plan, g_frame - began);
+        if (landed) return landed > 0;
     }
     return 0;
 }
 
-// After the last hit: stand on the capsule's button and ride it up. The button works on the first
-// tic after it has stopped.
-static int plan_capsule(cand_t *o) {
-    double slow = uniform(4, 20);
-    taps_t j = {0};
-    if (rnd() & 1) tap(&j, irand(0, 60), irand(1, 12));
-    for (int t = 0; t < 240 && o->n < MAX_INPUT; t++) {
-        move_t m = movement();
-        double x = O.cap_x - m.p.x, y = O.cap_y - m.p.y, d = hypot(x, y) + 1e-9;
-        double v = d / slow > 30 ? 30 : d / slow;
-        input_t i = push_to(&m, x / d * v, y / d * v, tapped(&j, t));
-        if (d < 3 && m.p.v < 1) i.fw = 0;
-        step(i);
-        o->in[o->n++] = i;
+// After the last hit: stand on the capsule's button while the capsule rises. The button works from
+// the first frame after it has stopped.
+static int plan_capsule(result_t *result) {
+    double slow = random_between(4, 20);
+    taps_t jumps = {0};
+    if (random_bits() & 1) tap(&jumps, random_int(0, 60), random_int(1, 12));
+    for (int t = 0; t < 240 && result->count < MAX_INPUT; t++) {
+        move_t metal = movement();
+        double x = opt.cap_x - metal.now.x, y = opt.cap_y - metal.now.y,
+               distance = hypot(x, y) + 1e-9;
+        double speed = distance / slow > 30 ? 30 : distance / slow;
+        input_t input =
+            push_to(&metal, x / distance * speed, y / distance * speed, tapped(&jumps, t));
+        if (distance < 3 && metal.now.speed < 1) input.forward = 0;
+        play_frame(input);
+        result->inputs[result->count++] = input;
         if (players[consoleplayer].exiting) return 1;
         if (late()) return 0;
     }
@@ -362,87 +443,105 @@ static int plan_capsule(cand_t *o) {
 
 // ---- workers -----------------------------------------------------------------------------------
 
-static void keep(cand_t *o, int parent) {
-    pstate_t s = player_state();
-    o->frame = g_frame;
-    o->parent = parent;
-    o->key = hash_mix(hash_mix(hash_mix(7, quantize(s.x, O.q_pos)), quantize(s.y, O.q_pos)),
-                      quantize(s.z, O.q_pos));
-    o->key = hash_mix(hash_mix(hash_mix(o->key, quantize(s.mx, O.q_mom)), quantize(s.my, O.q_mom)),
-                      quantize(s.mz, O.q_mom));
-    cand_t *p = &G->pool[(G->level == 1 ? (int)(rnd() % MAX_BEAM) : parent) * PER_PARENT],
-           *w = NULL;
+// Offers a state after a hit for the next level. Every parent has PER_PARENT places in the pool,
+// where its fastest results stay. The first level has only one parent, so there a random group is
+// used.
+static void keep(result_t *result, int parent) {
+    player_state_t state = player_state();
+    result->frame = g_frame;
+    result->parent = parent;
+    result->key = hash_mix(hash_mix(hash_mix(7, quantize(state.x, opt.round_position)),
+                                    quantize(state.y, opt.round_position)),
+                           quantize(state.z, opt.round_position));
+    result->key = hash_mix(hash_mix(hash_mix(result->key, quantize(state.momx, opt.round_momentum)),
+                                    quantize(state.momy, opt.round_momentum)),
+                           quantize(state.momz, opt.round_momentum));
+    result_t
+        *places =
+            &team->pool[(team->level == 1 ? (int)(random_bits() % MAX_BEAM) : parent) * PER_PARENT],
+        *worst = NULL;
+    // which place to use: that of the same result, else an empty one, else the slowest
     for (int i = 0; i < PER_PARENT; i++) {
-        if (p[i].ok && p[i].key == o->key) { // the same result again: only a faster one counts
-            if (p[i].frame <= o->frame) return;
-            w = &p[i];
+        if (places[i].ok && places[i].key == result->key) {
+            // the same result again: only a faster one counts
+            if (places[i].frame <= result->frame) return;
+            worst = &places[i];
             break;
         }
-        if (w && !w->ok) continue;
-        if (!w || !p[i].ok || p[i].frame > w->frame || (p[i].frame == w->frame && (rnd() & 1)))
-            w = &p[i];
+        if (worst && !worst->ok) continue;
+        if (!worst || !places[i].ok || places[i].frame > worst->frame ||
+            (places[i].frame == worst->frame && (random_bits() & 1)))
+            worst = &places[i];
     }
-    if (w->ok && w->frame < o->frame) return;
-    w->ok = 0;
+    if (worst->ok && worst->frame < result->frame) return;
+    worst->ok = 0;
     __sync_synchronize();
-    memcpy(&w->frame, &o->frame, offsetof(cand_t, in) - offsetof(cand_t, frame));
-    memcpy(w->in, o->in, o->n * sizeof *o->in);
+    memcpy(&worst->frame, &result->frame, offsetof(result_t, inputs) - offsetof(result_t, frame));
+    memcpy(worst->inputs, result->inputs, result->count * sizeof *result->inputs);
     __sync_synchronize();
-    w->ok = 1;
+    worst->ok = 1;
 }
 
+// Which of the kept states to go on from: any of them, or sometimes one that already led to a fast
+// hit.
 static int pick_parent(void) {
-    if (G->level == 1) return 0;
-    if (G->hits && chance(.2)) { // a state that already led to a fast hit
-        cand_t *b = NULL;
+    if (team->level == 1) return 0;
+    if (team->hits && chance(.2)) {
+        result_t *fastest = NULL;
         for (int i = 0; i < 4; i++) {
-            cand_t *e = &G->pool[rnd() % POOL];
-            if (e->ok && (!b || e->frame < b->frame)) b = e;
+            result_t *drawn = &team->pool[random_bits() % POOL];
+            if (drawn->ok && (!fastest || drawn->frame < fastest->frame)) fastest = drawn;
         }
-        if (b) return b->parent;
+        if (fastest) return fastest->parent;
     }
-    return rnd() % G->nbeam[G->level - 1];
+    return random_bits() % team->kept_states[team->level - 1];
 }
 
-static void attempts(const cand_t *from, int parent, cand_t *o) {
-    int lv = G->level, n0 = from ? from->n : 0;
-    for (int i = 0; i < n0; i++)
-        step(from->in[i]);
+// Gets to a kept state by playing all its inputs, takes a savestate there, and tries plan after
+// plan from it. `from` is NULL on the first level, which starts from the start frame.
+static void attempts(const result_t *from, int parent, result_t *result) {
+    int level = team->level, inputs_before = from ? from->count : 0;
+    for (int i = 0; i < inputs_before; i++)
+        play_frame(from->inputs[i]);
     if (from && g_frame != from->frame) _exit(3);
-    if (n0) memcpy(o->in, from->in, n0 * sizeof *o->in);
+    if (inputs_before) memcpy(result->inputs, from->inputs, inputs_before * sizeof *result->inputs);
     snap_alloc();
     snap_take();
-    for (int m = lv == 1 ? 100000 : 3000; m && !G->stop; m--) {
-        o->n = n0;
-        int hit = lv == LAST   ? plan_capsule(o)
-                  : lv == 1    ? plan_open(o)
-                  : rnd() % 12 ? plan_spindash(o)
-                               : plan_run(o);
+    for (int tries = level == 1 ? 100000 : 3000; tries && !team->stop; tries--) {
+        result->count = inputs_before;
+        int hit = level == CAPSULE     ? plan_capsule(result)
+                  : level == 1         ? plan_open(result)
+                  : random_bits() % 12 ? plan_spindash(result)
+                                       : plan_run(result);
         if (hit) {
-            int f = g_frame, b = G->best;
-            __sync_fetch_and_add(&G->hits, 1);
-            while (f < b && !__sync_bool_compare_and_swap(&G->best, b, f))
-                b = G->best;
-            if (!late()) keep(o, parent);
+            int frame = g_frame, best = team->best;
+            __sync_fetch_and_add(&team->hits, 1);
+            while (frame < best && !__sync_bool_compare_and_swap(&team->best, best, frame))
+                best = team->best;
+            if (!late()) keep(result, parent);
         }
         snap_load();
-        __sync_fetch_and_add(&G->trials, 1);
+        __sync_fetch_and_add(&team->trials, 1);
     }
     _exit(0);
 }
 
+// Picks states and makes attempts from them until the level's time is up. There is one worker per
+// processor thread. The attempts run in a child process, which starts as a copy of the game on the
+// start frame.
 static void worker(int id) {
-    rng_seed((unsigned long long)(now() * 1e6) ^ ((unsigned long long)(id + 1) << 40));
-    cand_t *o = shared(sizeof *o);
-    L = shared(sizeof *L);
-    while (!G->stop) {
-        int p = pick_parent(), status;
-        L->n = 0;
-        pid_t c = fork();
-        if (!c) attempts(G->level > 1 ? &G->beam[G->level - 1][p] : NULL, p, o);
-        waitpid(c, &status, 0);
+    random_seed((unsigned long long)(now() * 1e6) ^ ((unsigned long long)(id + 1) << 40));
+    result_t *result = shared_memory(sizeof *result);
+    local_plans = shared_memory(sizeof *local_plans);
+    while (!team->stop) {
+        int parent = pick_parent(), status;
+        local_plans->count = 0;
+        pid_t child = fork();
+        if (!child)
+            attempts(team->level > 1 ? &team->beam[team->level - 1][parent] : NULL, parent, result);
+        waitpid(child, &status, 0);
         if (status) {
-            __sync_fetch_and_add(&G->errors, 1);
+            __sync_fetch_and_add(&team->errors, 1);
             break;
         }
     }
@@ -451,106 +550,120 @@ static void worker(int id) {
 
 // ---- levels ------------------------------------------------------------------------------------
 
+// For sorting: the earliest hit first.
 static int by_frame(const void *a, const void *b) {
-    return (*(cand_t **)a)->frame - (*(cand_t **)b)->frame;
+    return (*(result_t **)a)->frame - (*(result_t **)b)->frame;
 }
 
-// The last frame a level's states are kept from. Attempts may run longer: a hit that is a little
-// late still shows which plans work.
-static int keep_until(int lv) {
-    int f = G->best + G->slack[lv];
-    int must = O.beat - 1 - (lv < LAST ? O.wait + O.gap * (O.hits - lv) : 0);
-    return O.beat && must < f ? must : f;
+// The latest hit that is kept on a level: `slack` frames after the fastest. With `beat`, it must
+// also leave enough time for what is still to come: at least `gap` frames for every other hit, and
+// `capsule_wait` from the last hit to the capsule. Attempts may run longer than this, because a hit
+// that is a little late still shows which plans work.
+static int keep_until(int level) {
+    int latest = team->best + team->slack[level];
+    int needed =
+        opt.beat - 1 - (level < CAPSULE ? opt.capsule_wait + opt.gap * (opt.hits - level) : 0);
+    return opt.beat && needed < latest ? needed : latest;
 }
 
-// Shares the beam between the frames inside the slack, without two results that round to the same
-// state.
-static int select_beam(int lv, int *at_best) {
-    static cand_t *v[POOL];
+// Chooses the states the next level starts from. Every frame from the fastest hit to the latest
+// allowed one gets the same number of places, and of states that round to the same only one is
+// kept. Returns how many. `at_best` becomes the number of results on the fastest frame.
+static int select_beam(int level, int *at_best) {
+    static result_t *sorted[POOL];
     static uint64_t seen[MAX_BEAM];
-    int n = 0, k = 0, end = keep_until(lv), frame = -1, used = 0;
+    int count = 0, kept = 0, latest = keep_until(level), frame = -1, on_frame = 0;
     *at_best = 0;
-    if (end < G->best) return 0;
-    int quota = O.beam / (end - G->best + 1);
+    if (latest < team->best) return 0;
+    int quota = opt.beam / (latest - team->best + 1);
     for (int i = 0; i < POOL; i++)
-        if (G->pool[i].ok && G->pool[i].frame <= end) v[n++] = &G->pool[i];
-    for (int i = n - 1; i > 0; i--) {
-        int j = rnd() % (i + 1);
-        cand_t *t = v[i];
-        v[i] = v[j], v[j] = t;
+        if (team->pool[i].ok && team->pool[i].frame <= latest) sorted[count++] = &team->pool[i];
+    // shuffle, so that chance decides between hits on the same frame
+    for (int i = count - 1; i > 0; i--) {
+        int j = random_bits() % (i + 1);
+        result_t *swap = sorted[i];
+        sorted[i] = sorted[j], sorted[j] = swap;
     }
-    qsort(v, n, sizeof *v, by_frame);
-    for (int i = 0; i < n && k < O.beam; i++) {
-        int dup = 0;
-        *at_best += v[i]->frame == G->best;
-        for (int s = 0; s < k && !dup; s++)
-            dup = seen[s] == v[i]->key;
-        if (v[i]->frame != frame) frame = v[i]->frame, used = 0;
-        if (dup || used >= quota) continue;
-        used++;
-        seen[k] = v[i]->key;
-        G->beam[lv][k++] = *v[i];
+    qsort(sorted, count, sizeof *sorted, by_frame);
+    for (int i = 0; i < count && kept < opt.beam; i++) {
+        int duplicate = 0;
+        *at_best += sorted[i]->frame == team->best;
+        for (int other = 0; other < kept && !duplicate; other++)
+            duplicate = seen[other] == sorted[i]->key;
+        if (sorted[i]->frame != frame) frame = sorted[i]->frame, on_frame = 0;
+        if (duplicate || on_frame >= quota) continue;
+        on_frame++;
+        seen[kept] = sorted[i]->key;
+        team->beam[level][kept++] = *sorted[i];
     }
-    return k;
+    return kept;
 }
 
-static int run_level(int lv) {
-    double t0 = now();
+// Searches one level for its number of seconds. Returns how many states were kept.
+static int run_level(int level) {
+    double began = now();
     int at_best = 0;
     for (int i = 0; i < POOL; i++)
-        G->pool[i].ok = 0;
-    G->best = 1 << 29;
-    G->trials = G->hits = 0;
-    G->level = lv;
-    G->stop = 0;
-    if (lv > 2 && lv < LAST) { // start with some plans that worked for the hit before
-        int n = G->nplan[lv - 1] < NGLOBAL ? G->nplan[lv - 1] : NGLOBAL;
-        for (int i = 0; i < n / 4; i++)
-            G->plan[lv][i] = G->plan[lv - 1][rnd() % n];
-        G->nplan[lv] = n / 4;
+        team->pool[i].ok = 0;
+    team->best = 1 << 29;
+    team->trials = team->hits = 0;
+    team->level = level;
+    team->stop = 0;
+    if (level > 2 && level < CAPSULE) { // start with some plans that worked for the hit before
+        int known =
+            team->plans_found[level - 1] < MAX_PLANS ? team->plans_found[level - 1] : MAX_PLANS;
+        for (int i = 0; i < known / 4; i++)
+            team->plan[level][i] = team->plan[level - 1][random_bits() % known];
+        team->plans_found[level] = known / 4;
     }
-    for (int i = 0; i < O.workers; i++)
-        if (!fork()) worker(i + lv * 100);
-    while (now() - t0 < O.seconds[lv] && !G->errors)
+    for (int i = 0; i < opt.workers; i++)
+        if (!fork()) worker(i + level * 100);
+    while (now() - began < opt.seconds[level] && !team->errors)
         usleep(50000);
-    G->stop = 1;
+    team->stop = 1;
     while (wait(NULL) > 0) {
     }
-    if (G->errors) {
+    if (team->errors) {
         printf("STOPPED: a state did not replay, or a worker crashed\n");
         exit(3);
     }
-    G->nbeam[lv] = G->hits ? select_beam(lv, &at_best) : 0;
-    printf("level %d: best frame %d (%d there, %d kept), %ld trials, %ld hits, %.0fs\n", lv,
-           G->hits ? G->best : -1, G->hits ? at_best : 0, G->nbeam[lv], G->trials, G->hits,
-           now() - t0);
-    return G->nbeam[lv];
+    team->kept_states[level] = team->hits ? select_beam(level, &at_best) : 0;
+    printf("level %d: best frame %d (%d there, %d kept), %ld trials, %ld hits, %.0fs\n", level,
+           team->hits ? team->best : -1, team->hits ? at_best : 0, team->kept_states[level],
+           team->trials, team->hits, now() - began);
+    return team->kept_states[level];
 }
 
 // ---- saved levels ------------------------------------------------------------------------------
 
-static int whole(int fd, void *p, size_t n, int out) {
-    for (size_t d = 0; d < n;) {
-        ssize_t r = out ? write(fd, (char *)p + d, n - d) : read(fd, (char *)p + d, n - d);
-        if (r <= 0) return 0;
-        d += r;
+// Writes (`out`) or reads this many bytes. Returns 0 if that fails.
+static int whole(int file, void *data, size_t bytes, int out) {
+    for (size_t done = 0; done < bytes;) {
+        ssize_t got = out ? write(file, (char *)data + done, bytes - done)
+                          : read(file, (char *)data + done, bytes - done);
+        if (got <= 0) return 0;
+        done += got;
     }
     return 1;
 }
 
-// Writes or reads a level's kept states and plans. Only for the same build and the same movie.
-static int level_file(const char *out, int lv, int save) {
+// Writes a level's kept states and good plans to a file in the folder `out`, or reads them back.
+// Only use such a file with the same build and the same movie: it checks the start frame and the
+// sizes, but cannot notice a changed movie.
+static int level_file(const char *out, int level, int save) {
     char path[4200];
-    int want[4] = {sizeof(cand_t), O.start, lv, NGLOBAL}, h[4];
-    memcpy(h, want, sizeof h);
-    snprintf(path, sizeof path, "%s/level%d.bin", out, lv);
-    int fd = open(path, save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0644);
-    int ok = fd >= 0 && whole(fd, h, sizeof h, save) && !memcmp(h, want, sizeof h) &&
-             whole(fd, &G->nbeam[lv], sizeof(int), save) && G->nbeam[lv] > 0 &&
-             G->nbeam[lv] <= MAX_BEAM && whole(fd, (void *)&G->nplan[lv], sizeof(int), save) &&
-             whole(fd, G->plan[lv], sizeof G->plan[lv], save) &&
-             whole(fd, G->beam[lv], G->nbeam[lv] * sizeof(cand_t), save);
-    if (fd >= 0) ok &= !close(fd);
+    int expected[4] = {sizeof(result_t), opt.start, level, MAX_PLANS}, header[4];
+    memcpy(header, expected, sizeof header);
+    snprintf(path, sizeof path, "%s/level%d.bin", out, level);
+    int file = open(path, save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0644);
+    int ok = file >= 0 && whole(file, header, sizeof header, save) &&
+             !memcmp(header, expected, sizeof header) &&
+             whole(file, &team->kept_states[level], sizeof(int), save) &&
+             team->kept_states[level] > 0 && team->kept_states[level] <= MAX_BEAM &&
+             whole(file, (void *)&team->plans_found[level], sizeof(int), save) &&
+             whole(file, team->plan[level], sizeof team->plan[level], save) &&
+             whole(file, team->beam[level], team->kept_states[level] * sizeof(result_t), save);
+    if (file >= 0) ok &= !close(file);
     if (!ok) printf("STOPPED: cannot %s %s\n", save ? "write" : "use", path);
     return ok;
 }
@@ -558,77 +671,78 @@ static int level_file(const char *out, int lv, int save) {
 int main(int argc, char **argv) {
     snap_reexec(argv);
     setvbuf(stdout, NULL, _IOLBF, 0);
-    config_t c = {0};
-    int ok = argc > 1 && cfg_file(&c, argv[1]), nmovie;
+    config_t config = {0};
+    int ok = argc > 1 && cfg_file(&config, argv[1]), nmovie;
     for (int i = 2; i < argc; i++)
-        ok &= cfg_line(&c, argv[i]);
+        ok &= cfg_line(&config, argv[i]);
     if (!ok) {
         fprintf(stderr, "usage: boss <config> [key=value ...]\n");
         return 1;
     }
-    char *work = strdup(cfg_str(&c, "work", "work")), *out;
-    input_t *movie = load_movie(cfg_str(&c, "movie", "movie.bin"), &nmovie);
-    if (!(out = realpath(cfg_str(&c, "out", "."), NULL))) {
+    char *work = strdup(cfg_str(&config, "work", "work")), *out;
+    input_t *movie = load_movie(cfg_str(&config, "movie", "movie.bin"), &nmovie);
+    if (!(out = realpath(cfg_str(&config, "out", "."), NULL))) {
         perror("out");
         return 1;
     }
-    G = shared(sizeof *G);
-    O.start = cfg_num(&c, "start", 0);
-    O.hits = cfg_num(&c, "hits", 8);
-    O.workers = cfg_num(&c, "workers", sysconf(_SC_NPROCESSORS_ONLN));
-    O.from = cfg_num(&c, "from", 1);
-    O.to = cfg_num(&c, "to", O.hits + 1);
-    O.beat = cfg_num(&c, "beat", 0);
-    O.gap = cfg_num(&c, "gap", 39);
-    O.wait = cfg_num(&c, "capsule_wait", 172);
-    O.beam = cfg_num(&c, "beam", MAX_BEAM);
-    O.cap_x = cfg_num(&c, "capsule_x", 4480);
-    O.cap_y = cfg_num(&c, "capsule_y", 3712);
-    O.q_pos = cfg_num(&c, "quantize_position", 8);
-    O.q_mom = cfg_num(&c, "quantize_momentum", 1);
-    O.reuse_local = cfg_num(&c, "reuse_local", .2);
-    O.reuse_global = cfg_num(&c, "reuse_global", .2);
-    const char *s = cfg_str(&c, "seconds", "150");
+    team = shared_memory(sizeof *team);
+    opt.start = cfg_num(&config, "start", 0);
+    opt.hits = cfg_num(&config, "hits", 8);
+    opt.workers = cfg_num(&config, "workers", sysconf(_SC_NPROCESSORS_ONLN));
+    opt.from = cfg_num(&config, "from", 1);
+    opt.to = cfg_num(&config, "to", opt.hits + 1);
+    opt.beat = cfg_num(&config, "beat", 0);
+    opt.gap = cfg_num(&config, "gap", 39);
+    opt.capsule_wait = cfg_num(&config, "capsule_wait", 172);
+    opt.beam = cfg_num(&config, "beam", MAX_BEAM);
+    opt.cap_x = cfg_num(&config, "capsule_x", 4480);
+    opt.cap_y = cfg_num(&config, "capsule_y", 3712);
+    opt.round_position = cfg_num(&config, "quantize_position", 8);
+    opt.round_momentum = cfg_num(&config, "quantize_momentum", 1);
+    opt.reuse_local = cfg_num(&config, "reuse_local", .2);
+    opt.reuse_global = cfg_num(&config, "reuse_global", .2);
+    const char *list = cfg_str(&config, "seconds", "150");
     for (int i = 1; i < MAX_LEVEL; i++) { // the last number counts for the levels after it too
-        O.seconds[i] = atof(s);
-        if (strchr(s, ',')) s = strchr(s, ',') + 1;
+        opt.seconds[i] = atof(list);
+        if (strchr(list, ',')) list = strchr(list, ',') + 1;
     }
-    s = cfg_str(&c, "slack", "10,8,7,6,5,4,4,3");
+    list = cfg_str(&config, "slack", "10,8,7,6,5,4,4,3");
     for (int i = 1; i < MAX_LEVEL; i++) {
-        G->slack[i] = s ? atoi(s) : 2;
-        if (s && (s = strchr(s, ','))) s++;
+        team->slack[i] = list ? atoi(list) : 2;
+        if (list && (list = strchr(list, ','))) list++;
     }
-    if (cfg_unknown(&c)) return 1;
-    LAST = O.hits + 1;
-    if (LAST >= MAX_LEVEL || O.beam < 1 || O.beam > MAX_BEAM || O.start >= nmovie || O.from < 1 ||
-        O.to < O.from || O.to > LAST) {
+    if (cfg_unknown(&config)) return 1;
+    CAPSULE = opt.hits + 1;
+    if (CAPSULE >= MAX_LEVEL || opt.beam < 1 || opt.beam > MAX_BEAM || opt.start >= nmovie ||
+        opt.from < 1 || opt.to < opt.from || opt.to > CAPSULE) {
         fprintf(stderr, "a setting is out of range\n");
         return 1;
     }
-    G->slack[LAST] = 0;
-    rng_seed((unsigned long long)(now() * 1e6));
-    if (O.from > 1 && !level_file(out, O.from - 1, 0)) return 1;
+    team->slack[CAPSULE] = 0;
+    random_seed((unsigned long long)(now() * 1e6));
+    if (opt.from > 1 && !level_file(out, opt.from - 1, 0)) return 1;
+    // play the movie up to the start frame; all workers begin there
     start_game(work);
-    while (g_frame < O.start)
-        step(movie[g_frame]);
-    headless();
+    while (g_frame < opt.start)
+        play_frame(movie[g_frame]);
+    go_headless();
     long trials = 0;
-    for (int lv = O.from; lv <= O.to; lv++) {
-        if (!run_level(lv)) {
-            printf(G->hits ? "nothing fast enough\n" : "nothing landed\n");
+    for (int level = opt.from; level <= opt.to; level++) {
+        if (!run_level(level)) {
+            printf(team->hits ? "nothing fast enough\n" : "nothing landed\n");
             return 2;
         }
-        trials += G->trials;
-        if (lv < LAST && !level_file(out, lv, 1)) return 1;
+        trials += team->trials;
+        if (level < CAPSULE && !level_file(out, level, 1)) return 1;
     }
-    if (O.to < LAST) {
-        printf("result: stopped after level %d, %ld trials\n", O.to, trials);
+    if (opt.to < CAPSULE) {
+        printf("result: stopped after level %d, %ld trials\n", opt.to, trials);
         fflush(stdout);
         _exit(0);
     }
-    const cand_t *b = &G->beam[LAST][0];
-    printf("result: frame %d (%d frames), %ld trials\n", b->frame, b->n, trials);
-    if (!save_inputs(out, b->in, b->n)) return 1;
+    const result_t *best = &team->beam[CAPSULE][0];
+    printf("result: frame %d (%d frames), %ld trials\n", best->frame, best->count, trials);
+    if (!save_inputs(out, best->inputs, best->count)) return 1;
     fflush(stdout);
     _exit(0);
 }

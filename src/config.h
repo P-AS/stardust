@@ -1,42 +1,45 @@
-// "key = value" files; '#' starts a comment. Command-line key=value pairs override the file.
+// Settings files, such as examples/gfz1.conf: one "key = value" per line, and '#' starts a comment.
+// The same key=value on the command line replaces what the file says.
 #ifndef CONFIG_H
 #define CONFIG_H
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define CFG_MAX 64
+#define CFG_MAX 64 // most settings
 typedef struct {
     char key[CFG_MAX][48], val[CFG_MAX][512];
-    int used[CFG_MAX], n;
+    int used[CFG_MAX]; // 1 once the program has asked for this setting
+    int n;             // number of settings
 } config_t;
 
-// Returns 0 when the line is neither empty nor a key = value pair.
+// Reads one line. Returns 0 when it is neither empty nor a "key = value" pair.
 static int cfg_line(config_t *c, const char *line) {
-    char buf[640];
-    snprintf(buf, sizeof buf, "%s", line);
-    char *h = strchr(buf, '#');
-    if (h) *h = 0;
-    char *p = buf + strspn(buf, " \t\r\n");
-    if (!*p) return 1;
-    char *eq = strchr(p, '=');
-    if (!eq || eq == p) return 0;
-    *eq = 0;
-    char *v = eq + 1 + strspn(eq + 1, " \t");
-    for (char *e = p + strlen(p); e > p && strchr(" \t", e[-1]);)
-        *--e = 0;
-    for (char *e = v + strlen(v); e > v && strchr(" \t\r\n", e[-1]);)
-        *--e = 0;
+    char text[640];
+    snprintf(text, sizeof text, "%s", line);
+    char *comment = strchr(text, '#');
+    if (comment) *comment = 0;
+    char *key = text + strspn(text, " \t\r\n");
+    if (!*key) return 1;
+    char *equals = strchr(key, '=');
+    if (!equals || equals == key) return 0;
+    *equals = 0;
+    char *value = equals + 1 + strspn(equals + 1, " \t");
+    for (char *end = key + strlen(key); end > key && strchr(" \t", end[-1]);)
+        *--end = 0;
+    for (char *end = value + strlen(value); end > value && strchr(" \t\r\n", end[-1]);)
+        *--end = 0;
     int i = 0;
-    while (i < c->n && strcmp(c->key[i], p))
+    while (i < c->n && strcmp(c->key[i], key))
         i++;
     if (i == CFG_MAX) return 0;
     if (i == c->n) c->n++;
-    snprintf(c->key[i], sizeof c->key[i], "%s", p);
-    snprintf(c->val[i], sizeof c->val[i], "%s", v);
+    snprintf(c->key[i], sizeof c->key[i], "%s", key);
+    snprintf(c->val[i], sizeof c->val[i], "%s", value);
     return 1;
 }
 
+// Reads a settings file. Returns 0 when it is missing or has a line that cannot be read.
 static int cfg_file(config_t *c, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -51,6 +54,7 @@ static int cfg_file(config_t *c, const char *path) {
     return ok;
 }
 
+// The value of a setting as text, or `def` when it is not set.
 static const char *cfg_str(config_t *c, const char *key, const char *def) {
     for (int i = 0; i < c->n; i++)
         if (!strcmp(c->key[i], key)) {
@@ -60,12 +64,14 @@ static const char *cfg_str(config_t *c, const char *key, const char *def) {
     return def;
 }
 
+// The value of a setting as a number, or `def` when it is not set.
 static double cfg_num(config_t *c, const char *key, double def) {
     const char *s = cfg_str(c, key, NULL);
     return s ? atof(s) : def;
 }
 
-// A misspelt key must not be ignored silently. Call after every key has been read.
+// Prints the settings the program never asked for, and returns how many there are: a misspelt one
+// must not be ignored silently. Call it after every setting has been read.
 static int cfg_unknown(const config_t *c) {
     int bad = 0;
     for (int i = 0; i < c->n; i++)
