@@ -47,7 +47,7 @@ must make sense to them, not only to an AI model or to whoever wrote them.
   `src/archive.h`: `scatter`'s memory of states.
 - `src/engine.h`: starts the game, plays a frame, reads the player. `src/snap.h`: the savestate.
   `src/files.h`: the game's file reads during a search. `src/dedup.h`: finds duplicates and keeps the best.
-  `src/config.h`: settings files.
+  `src/config.h`: settings files. `src/presence.h`: the Discord status; only a tool's main process may call it.
 - `scripts/core.sh`: asks the SRB2 core's makefiles for flags and objects, and git for its commit.
   `scripts/link.sh`: compiles a tool and links it to the core. `scripts/movie.py`: converts movies.
 - `tests/`: `unit.c` and `test_movie.py` need no game; `snapshot.c` does.

@@ -20,6 +20,7 @@
 // finish, and the search ends there. The movie's own line is never dropped, so the result cannot be
 // slower than the movie.
 #include "line.h"
+#include "presence.h"
 
 #define MAX_STEPS 400
 
@@ -71,6 +72,9 @@ static options_t opt;
 static team_t *team;
 static result_t *beam[MAX_STEPS + 1]; // beam[k]: the states kept after k steps
 static dedup_t results;               // this step's results, without duplicates
+static presence_t presence;           // the status in Discord; only this main process uses it
+static const char *stage_name;        // what the status calls the stage
+static int best_finish;               // the frame of the fastest finish so far, in the movie
 
 // ---- workers -----------------------------------------------------------------------------------
 //
@@ -249,6 +253,13 @@ static int select_beam(int step, selection_t *sel) {
     return kept;
 }
 
+// The first line of the Discord status, such as "route: Greenflower 1".
+static const char *details_text(void) {
+    static char text[160];
+    snprintf(text, sizeof text, "route: %s", stage_name);
+    return text;
+}
+
 // One round: goes through the stage step by step until a state finishes. Writes the inputs of the
 // fastest finish to `out` and returns how many, or 0 if nothing finished.
 static int search(int round, input_t *out) {
@@ -295,6 +306,10 @@ static int search(int round, input_t *out) {
                team->trials, team->died / percent, team->hurt / percent, team->far / percent,
                *results.dropped, now() - began);
         fflush(stdout);
+        char state[128];
+        snprintf(state, sizeof state, "best: finish on frame %d, step %d at frame %d", best_finish,
+                 step + 1, opt.start + (step + 1) * line_opt.chunk);
+        presence_update(&presence, details_text(), state);
         if (!team->kept_states[step + 1]) return 0;
     }
     return 0;
@@ -329,6 +344,9 @@ int main(int argc, char **argv) {
     opt.rounds = cfg_num(&config, "rounds", 1);
     opt.max_dev = cfg_num(&config, "max_dev", 500);
     line_settings(&config);
+    presence_start(&presence, cfg_str(&config, "discord", NULL));
+    stage_name = cfg_str(&config, "discord_stage", NULL);
+    if (!stage_name) stage_name = presence_default_name(argv[1]);
     if (cfg_unknown(&config)) return 1;
     if (line_opt.chunk < 1 || line_opt.chunk > MAX_CHUNK || opt.beam < 2 || opt.start >= nmovie ||
         opt.batch < 1) {
@@ -367,6 +385,7 @@ int main(int argc, char **argv) {
     memcpy(best, movie + opt.start, frames * sizeof *best);
     double score = finish_score(&guide->exit_state, frames);
     printf("movie: finishes on frame %d (%d frames)\n", opt.start + frames, frames);
+    best_finish = opt.start + frames;
 
     // every round starts from the best line so far
     line_frame_t *new_line = shared_memory(sizeof *new_line * MAX_LINE);
@@ -391,6 +410,7 @@ int main(int argc, char **argv) {
             memcpy(guide->line, new_line, sizeof *new_line * *new_length);
             guide->length = *new_length;
             if (line_opt.goal) line_opt.goal = frames; // the same place, on the new line
+            best_finish = opt.start + frames;
             if (!save_inputs(out, best, frames)) return 1;
         }
     }

@@ -246,6 +246,35 @@ fourth hit more time. Use the same build, movie and `start` for both.
 | `reuse_local`, `reuse_global` | 0.2, 0.2 | The share of plans that are changed copies of one that worked from the same state, or from any state on this level. The rest are new |
 | `quantize_position`, `quantize_momentum` | 8, 1 | As in `route` |
 
+## Discord status
+
+The three searches can show what they are doing in your Discord profile ("Playing ..."), for example:
+
+```
+route: Greenflower 1
+best: finish on frame 598, step 12 at frame 450
+```
+
+Discord shows the time since the search began, too. It is off unless you set `discord`. You need an application ID once:
+
+1. Go to https://discord.com/developers/applications and create a new application. Its name is what Discord shows
+   after "Playing", so call it for example "Trailblazer".
+2. Copy its **Application ID** (a long number, also called client ID) from the General Information page.
+3. Put it in the settings file or on the command line: `discord = 123456789012345678`.
+
+The Discord app must be running on the same computer as the search. It talks to the app through a local socket, with
+no library and no internet connection of its own. If Discord is not running, the search goes on as before and tries
+again once a minute. The status changes at most every 15 seconds, and only the main process of a search sends it,
+never a worker.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `discord` | off | The application ID, as above. Without it nothing is sent |
+| `discord_stage` | the settings file's name | The stage's name in the status. `gfz1.conf` shows "gfz1"; set `Greenflower 1` to show that instead |
+
+What each tool shows: `route` the best finish so far and the step it is at; `scatter` the best finish so far and the
+seconds it has run; `boss` the hit (or the capsule) being searched and the best frame found for it.
+
 ## Credits
 
 Searching step by step with a reward ("breadth-first search"), and finding duplicates by rounding, are ideas from

@@ -9,6 +9,9 @@
 #include "../src/config.h"
 #include "../src/dedup.h"
 #include "../src/archive.h"
+#include "../src/presence.h"
+#include <sys/stat.h>
+#include <sys/un.h>
 
 static void *shared_memory(size_t n) {
     return mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -172,6 +175,75 @@ static void archive_cleaning(void) { // many processes fill it, then it is clean
     assert(a.bursts[keep[0]].seed == seed);
 }
 
+static void presence_text(void) {
+    char buffer[64];
+    size_t n = presence_frame(buffer, 1, "{}");
+    assert(n == 10 && !memcmp(buffer, "\1\0\0\0\2\0\0\0{}", 10));
+    char out[64];
+    assert(presence_escape(out, sizeof out, "a\"b\\c\n", 100) == 13 &&
+           !strcmp(out, "a\\\"b\\\\c\\u000a"));
+    assert(presence_escape(out, sizeof out, "abcdef", 3) == 3 && !strcmp(out, "abc"));
+    assert(presence_escape(out, 4, "abcdef", 100) == 3); // too small: cut, still 0-ended
+    assert(presence_escape(out, sizeof out, "a\xc3\xa9", 2) ==
+           1); // not in the middle of an "e acute"
+    char json[512];
+    assert(presence_activity(json, sizeof json, 42, "route: \"x\"", "best", 1000, 7));
+    assert(strstr(json, "\"pid\":42") && strstr(json, "\"details\":\"route: \\\"x\\\"\"") &&
+           strstr(json, "\"start\":1000") && strstr(json, "\"nonce\":\"7-42\""));
+    assert(!presence_activity(json, 20, 42, "a", "b", 0, 1)); // too small
+    assert(!strcmp(presence_default_name("gfz1b/gfz1.conf"), "gfz1"));
+}
+
+// A pretend Discord: a child process listens on a socket, answers the handshake with READY, and
+// passes on the first status it receives through a pipe.
+static void presence_talks(void) {
+    char dir[] = "/tmp/presence-test-XXXXXX", path[100];
+    assert(mkdtemp(dir));
+    snprintf(path, sizeof path, "%s/discord-ipc-0", dir);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof address.sun_path, "%s", path);
+    int server = socket(AF_UNIX, SOCK_STREAM, 0), pipes[2];
+    assert(!bind(server, (struct sockaddr *)&address, sizeof address) && !listen(server, 1));
+    assert(!pipe(pipes));
+    if (!fork()) {
+        int fd = accept(server, NULL, NULL);
+        char buffer[2048], reply[256];
+        ssize_t got = read(fd, buffer, sizeof buffer); // the handshake
+        int ok = got > 8 && strstr(buffer + 8, "\"client_id\":\"1234\"");
+        write(fd, reply, presence_frame(reply, 1, "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\"}"));
+        got = read(fd, buffer, sizeof buffer - 1); // the status
+        buffer[got > 0 ? got : 0] = 0;
+        write(pipes[1], ok ? buffer : "bad handshake", ok ? got : 13);
+        _exit(0);
+    }
+    setenv("XDG_RUNTIME_DIR", dir, 1);
+    presence_t p;
+    presence_start(&p, "12x4");
+    assert(!p.enabled); // not a number
+    presence_start(&p, NULL);
+    assert(!p.enabled);
+    presence_start(&p, "1234");
+    presence_update(&p, "route: test", "best: finish on frame 598");
+    assert(p.ready && p.last_sent);
+    char got[2048] = {0};
+    assert(read(pipes[0], got, sizeof got - 1) > 8);
+    assert(got[0] == 1 && strstr(got + 8, "SET_ACTIVITY") && strstr(got + 8, "route: test"));
+    double sent = p.last_sent;
+    presence_update(&p, "route: test", "again"); // too soon: nothing is sent
+    assert(p.last_sent == sent);
+    wait(NULL);
+    unlink(path);
+    rmdir(dir);
+    // no Discord: it gives up quietly and does not try again at once
+    presence_t q;
+    presence_start(&q, "1234");
+    setenv("XDG_RUNTIME_DIR", "/nonexistent", 1);
+    setenv("TMPDIR", "/nonexistent", 1);
+    presence_update(&q, "a", "b");
+    assert(q.fd < 0 && q.retry_at > presence_clock());
+    close(server);
+}
+
 int main(void) {
     assert(quantize(-.5, 16) == -1 && quantize(15.9, 16) == 0);
     config();
@@ -181,6 +253,8 @@ int main(void) {
     archive_keeps_the_best();
     archive_full();
     archive_cleaning();
+    presence_text();
+    presence_talks();
     puts("unit tests passed");
     return 0;
 }

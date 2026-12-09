@@ -31,6 +31,7 @@
 #include "engine.h"
 #include "config.h"
 #include "dedup.h"
+#include "presence.h"
 
 #define MAX_INPUT 700 // longest fight, in frames
 #define MAX_BEAM 600  // most states kept per level
@@ -710,6 +711,24 @@ static int select_beam(int level, selection_t *selected) {
 }
 
 // Searches one level for its number of seconds. Returns how many states were kept.
+static presence_t presence;    // the status in Discord; only the main process uses it
+static const char *stage_name; // what the status calls the stage
+
+// Updates the Discord status with the level being searched and the best frame found for it so far.
+static void show_level(int level) {
+    char details[160], what[48], state[128];
+    snprintf(details, sizeof details, "boss: %s", stage_name);
+    if (level == CAPSULE)
+        snprintf(what, sizeof what, "capsule");
+    else
+        snprintf(what, sizeof what, "hit %d of %d", level, opt.hits);
+    if (team->best >= 1 << 29)
+        snprintf(state, sizeof state, "%s: nothing found yet", what);
+    else
+        snprintf(state, sizeof state, "%s: best at frame %d", what, team->best);
+    presence_update(&presence, details, state);
+}
+
 static int run_level(int level) {
     double began = now();
     selection_t selected = {0};
@@ -729,8 +748,10 @@ static int run_level(int level) {
     }
     for (int i = 0; i < opt.workers; i++)
         if (!fork()) worker(i + level * 100);
-    while (now() - began < opt.seconds[level] && !team->errors)
+    while (now() - began < opt.seconds[level] && !team->errors) {
         usleep(50000);
+        show_level(level);
+    }
     team->stop = 1;
     while (wait(NULL) > 0) {
     }
@@ -834,6 +855,8 @@ int main(int argc, char **argv) {
         team->slack[i] = list ? atoi(list) : 2;
         if (list && (list = strchr(list, ','))) list++;
     }
+    presence_start(&presence, cfg_str(&config, "discord", NULL));
+    stage_name = cfg_str(&config, "discord_stage", presence_default_name(argv[1]));
     if (cfg_unknown(&config)) return 1;
     CAPSULE = opt.hits + 1;
     if (CAPSULE >= MAX_LEVEL || opt.beam < 1 || opt.beam > MAX_BEAM || opt.start >= nmovie ||

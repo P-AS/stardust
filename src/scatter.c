@@ -15,6 +15,7 @@
 // `route` is the other search for the same job: it goes through the stage once, and keeps only the
 // most promising states of each step.
 #include "line.h"
+#include "presence.h"
 #include "archive.h"
 #include "m_random.h"
 
@@ -42,6 +43,8 @@ typedef struct {
     uint64_t seed;              // for the random numbers
 } team_t;
 
+static presence_t presence;    // the status in Discord; only the main process uses it
+static const char *stage_name; // what the status calls the stage
 static options_t opt;
 static team_t *team;
 static archive_t archive;
@@ -327,6 +330,8 @@ int main(int argc, char **argv) {
     static const char *const other[] = {"beam", "trials", "rounds", "per_parent"};
     for (int i = 0; i < 4; i++)
         cfg_str(&config, other[i], NULL);
+    presence_start(&presence, cfg_str(&config, "discord", NULL));
+    stage_name = cfg_str(&config, "discord_stage", presence_default_name(argv[1]));
     if (cfg_unknown(&config)) return 1;
     size_t size = 1024;
     while (size < cells && size < 1u << 30)
@@ -408,6 +413,11 @@ int main(int argc, char **argv) {
                team->hurt / percent, team->far / percent, team->late / percent,
                archive.counts->dropped);
         archive.counts->dropped = 0;
+        char details[160], state[128];
+        snprintf(details, sizeof details, "scatter: %s", stage_name);
+        snprintf(state, sizeof state, "best: finish on frame %d, %.0f seconds in",
+                 opt.start + frames, now() - began);
+        presence_update(&presence, details, state);
         int crowded = archive.counts->cells > .6 * archive.size;
         if (archive.counts->full || crowded || archive.counts->bursts > .7 * archive.max_bursts) {
             archive_clean(&archive, crowded ? .5 : 1, team->hot, team->nhot, shared_memory,
