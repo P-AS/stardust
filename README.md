@@ -217,6 +217,12 @@ capsule's button.
 **Slack**: the fastest hit can leave Metal in a bad place for the next one. So hits that come a few frames later than the
 fastest are kept too. `slack` says how many frames later, for every hit.
 
+**Getting the boss stuck** (`pin=1`): after a hit he flies about 300 map units away. If a wall or a step in the floor
+stops him, he stays there, and the next hit can come after 39 frames instead of 42 or more. So after every hit, the search
+measures his **room**: how far he can fly before something stops him, in the direction where that is shortest. The beam is
+divided into five shares by that distance: up to 20, 80, 160 and 280 map units, and more. Without this, early hits out in
+the open push out later ones that leave him at a wall.
+
 The log has one line per level. "level 3: best frame 2062 (30 there, 65 kept)" means that the fastest third hit landed on
 frame 2062, that 30 results did so, and that the next level starts from 65 states.
 
@@ -231,6 +237,8 @@ fourth hit more time. Use the same build, movie and `start` for both.
 | `slack` | 10,8,7,6,5,4,4,3 | See above, one number per hit |
 | `beat` | 0 | The frame of a capsule press you want to beat. States that are already too late for that are dropped. 0: off |
 | `gap`, `capsule_wait` | 39, 172 | What `beat` counts with: the fewest frames from one hit to the next, and from the last hit to the capsule |
+| `pin` | 0 | 1: also try to get the boss stuck, see above. 0: only look for early hits |
+| `jump`, `jump_speed` | 0, 25 | The share of new plans that only jump, without stopping to charge a spindash, from 0 to 1. They are used when Metal moves at no more than `jump_speed` map units per frame after the hit |
 | `from`, `to` | 1, the capsule | The first and last level to search |
 | `hits` | 8 | Hits the boss takes |
 | `beam` | 600 | States kept per level, at most 600 |

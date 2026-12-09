@@ -14,6 +14,10 @@
 // The fastest hit may leave Metal in a bad place for the next one. So hits that come up to `slack`
 // frames later than the fastest are kept too.
 //
+// With `pin`, the search also tries to get the boss stuck. If a wall or a step in the floor stops
+// him when he flies away, he stays there, and the next hit can come sooner. See "getting him stuck"
+// below.
+//
 // With `beat`, the frame of a capsule press you want to beat, states that are already too late for
 // that are dropped. After every level the kept states are saved in `out`. `to` stops after a level,
 // and a later search can go on from there with `from`.
@@ -31,7 +35,7 @@
 #define MAX_INPUT 700 // longest fight, in frames
 #define MAX_BEAM 600  // most states kept per level
 #define MAX_LEVEL 16
-#define PER_PARENT 10 // results that one state may add to a level; the fastest stay
+#define PER_PARENT 20 // room in the pool for the results of one state; the fastest stay
 #define POOL (MAX_BEAM * PER_PARENT)
 #define PLAN_FRAMES 64     // frames a plan has to land its hit
 #define PLAN_NUMBERS 16    // numbers in a spindash plan
@@ -45,6 +49,7 @@ typedef struct {
     int count;       // number of inputs
     int parent;      // the state it came from: its number in the beam of the level before
     uint64_t key;    // states with the same key count as the same
+    int room;        // how far the boss can fly before he is stopped, see boss_room()
     input_t inputs[MAX_INPUT];
 } result_t;
 
@@ -66,6 +71,7 @@ typedef struct {
     volatile int best; // the frame of this level's fastest hit
     volatile int errors;
     volatile long trials, hits; // attempts on this level, and how many landed the hit
+    volatile int jump_best;     // the fastest hit without a spindash on this level
     // good plans found, by level; can be more than are remembered
     volatile int plans_found[MAX_LEVEL];
     int kept_states[MAX_LEVEL]; // states kept, by level
@@ -77,9 +83,9 @@ typedef struct {
 
 // The settings. README.md explains each of them.
 static struct {
-    int start, workers, beam, hits, from, to, beat, gap, capsule_wait;
+    int start, workers, beam, hits, from, to, beat, gap, capsule_wait, pin;
     double seconds[MAX_LEVEL], cap_x, cap_y, round_position, round_momentum, reuse_local,
-        reuse_global;
+        reuse_global, jump, jump_speed;
 } opt;
 static team_t *team;
 static local_plans_t *local_plans; // good plans for the state this worker is on
@@ -95,6 +101,51 @@ static mobj_t *boss(void) {
 // Too late to be kept on this level, so the attempt can stop.
 static int late(void) {
     return g_frame > team->best + team->slack[team->level];
+}
+
+// ---- getting him stuck -------------------------------------------------------------------------
+//
+// After a hit the boss flies about 300 map units away. When something blocks his way he loses all
+// his speed and stays there until the next hit. Against a wall, he can be kept in one spot for the
+// rest of the fight. An early hit in the open is often worth less than a later one that leaves him
+// at a wall.
+//
+// So with `pin`, the states are divided into bands by how much room he has left, and every band has
+// its own share of the beam. Early hits in the open then cannot push out the states where he is
+// stuck.
+
+#define BANDS 5
+#define ROOM_LIMIT 500                                         // map units; further than he flies
+static const int BAND[BANDS] = {20, 80, 160, 280, ROOM_LIMIT}; // the most room in each band
+// About how many frames later than the earliest possible the next hits come, by band. From fights
+// that were searched before: 39 frames from hit to hit when he is stuck, 40 after 120 units, 42 or
+// more in the open.
+static const int BAND_COST[BANDS] = {0, 1, 1, 3, 3};
+
+static int band_of(int room) {
+    int band = 0;
+    while (opt.pin && band < BANDS - 1 && room > BAND[band])
+        band++;
+    return band;
+}
+
+// How far can he fly before a wall or a step stops him? Tries 24 directions, 10 map units at a
+// time, and returns the shortest distance. Metal's position decides which way he really flies, so
+// this only says that he can be stopped, not that he will be. It disturbs the game: load the
+// savestate afterwards.
+static int boss_room(void) {
+    mobj_t *egg = boss();
+    if (!egg) return ROOM_LIMIT;
+    egg->flags |= MF_NOCLIPTHING; // only the level counts, not Metal or other objects
+    for (int distance = 10; distance < ROOM_LIMIT; distance += 10)
+        for (int i = 0; i < 24; i++) {
+            fixed_t x = egg->x + (fixed_t)(distance * cos(i * M_PI / 12) * 65536);
+            fixed_t y = egg->y + (fixed_t)(distance * sin(i * M_PI / 12) * 65536);
+            if (!P_CheckPosition(egg, x, y) || tmfloorz > egg->z ||
+                tmceilingz - tmfloorz < egg->height)
+                return distance;
+        }
+    return ROOM_LIMIT;
 }
 
 // ---- steering ----------------------------------------------------------------------------------
@@ -292,10 +343,10 @@ enum {
     JUMP,          // frames from the release to the jump
     HOLD,          // how long that jump is held
     AGAIN,         // frames until Jump is pressed a second time
-    SPARE,         // not used
+    TURN_BACK,     // without a spindash: frame to stop braking and head for him
     HIT,           // frame to reach him on
     PUSH_OR_HOLD2, // how hard to push until AIR_TIME, and also how long the second Jump is held
-    SPARE2,        // not used
+    NO_SPIN,       // above 0.5: only jump, without a spindash, see jump_only()
     BRAKE_TURN,    // brake this far off straight back; 1 is 0.8 radians
     SPARE3         // not used
 };
@@ -303,14 +354,14 @@ enum {
 static const double LOWEST[PLAN_NUMBERS] = {
     [RELEASE] = 22,      [AIR_TURN] = -3.2, [OFFSET_X] = -50,  [OFFSET_Y] = -50,
     [KEEP] = 0,          [AIR_TIME] = 0,    [HOLD_FIRST] = 0,  [JUMP] = 1,
-    [HOLD] = 1,          [AGAIN] = 1,       [SPARE] = 0,       [HIT] = 36,
-    [PUSH_OR_HOLD2] = 0, [SPARE2] = 0,      [BRAKE_TURN] = -1, [SPARE3] = 0,
+    [HOLD] = 1,          [AGAIN] = 1,       [TURN_BACK] = 0,   [HIT] = 36,
+    [PUSH_OR_HOLD2] = 0, [NO_SPIN] = 0,     [BRAKE_TURN] = -1, [SPARE3] = 0,
 };
 static const double HIGHEST[PLAN_NUMBERS] = {
     [RELEASE] = 42,       [AIR_TURN] = 3.2, [OFFSET_X] = 50,  [OFFSET_Y] = 50,
     [KEEP] = 1,           [AIR_TIME] = 14,  [HOLD_FIRST] = 9, [JUMP] = 14,
-    [HOLD] = 12,          [AGAIN] = 8,      [SPARE] = 24,     [HIT] = 46,
-    [PUSH_OR_HOLD2] = 50, [SPARE2] = 1,     [BRAKE_TURN] = 1, [SPARE3] = 1,
+    [HOLD] = 12,          [AGAIN] = 8,      [TURN_BACK] = 24, [HIT] = 46,
+    [PUSH_OR_HOLD2] = 50, [NO_SPIN] = 1,    [BRAKE_TURN] = 1, [SPARE3] = 1,
 };
 
 // A completely new plan. Some numbers get a simple value more often, because that often works.
@@ -322,6 +373,7 @@ static void random_plan(double *plan) {
     if (random_bits() % 2) plan[PUSH_OR_HOLD2] = 0;
     if (random_bits() % 2) plan[PUSH_OR_HOLD2] = 50;
     if (random_bits() % 2) plan[BRAKE_TURN] = 0;
+    if (opt.jump > 0) plan[NO_SPIN] = chance(opt.jump);
 }
 
 // Changes one to three numbers of a plan, mostly by a little.
@@ -373,7 +425,15 @@ static void remember_plan(const double *plan, int gap) {
     local_plans->plan[worst].gap = gap;
 }
 
-// Makes up a spindash plan, as described above, and plays it.
+// Should this plan skip the spindash and only jump? A hit throws Metal back. If that was slow
+// enough
+// (`jump_speed`), he may be able to turn around in time without stopping to charge.
+static int jump_only(const double *plan, const move_t *metal) {
+    return opt.jump > 0 && plan[NO_SPIN] > .5 && metal->now.speed <= opt.jump_speed;
+}
+
+// Makes up a spindash plan, as described above, and plays it. Without the spindash, it brakes until
+// TURN_BACK, then heads for the boss, and jumps 18 frames earlier than it otherwise would.
 static int plan_spindash(result_t *result) {
     double plan[PLAN_NUMBERS];
     pick_plan(plan);
@@ -381,9 +441,11 @@ static int plan_spindash(result_t *result) {
         hit = plan[HIT], began = g_frame;
     int charging = 0;
     taps_t jumps = {0};
-    tap(&jumps, release + (int)plan[JUMP], plan[HOLD]);
-    tap(&jumps, jumps.at[0] + jumps.hold[0] + (int)plan[AGAIN], plan[PUSH_OR_HOLD2]);
     move_t metal = movement();
+    int no_spin = jump_only(plan, &metal), jump_at = release + (int)plan[JUMP];
+    if (no_spin) jump_at -= 18, release = plan[TURN_BACK];
+    tap(&jumps, jump_at, plan[HOLD]);
+    tap(&jumps, jumps.at[0] + jumps.hold[0] + (int)plan[AGAIN], plan[PUSH_OR_HOLD2]);
     double back = atan2(-metal.now.momy, -metal.now.momx);
     for (int t = 0; t < PLAN_FRAMES; t++) {
         mobj_t *egg = boss();
@@ -394,8 +456,9 @@ static int plan_spindash(result_t *result) {
         double y = UNITS(egg->y) + UNITS(egg->momy) * fly + plan[OFFSET_Y] - metal.now.y,
                toward = atan2(y, x);
         input_t input;
+        if (no_spin) jump |= tapped(&jumps, t); // it may jump before it turns back
         if (t < release) {
-            if (charging || (metal.now.ground && metal.speed < 5)) {
+            if (!no_spin && (charging || (metal.now.ground && metal.speed < 5))) {
                 charging = 1;
                 input = push(&metal, 0, toward, jump, 1);
             } else if (t < air_time)
@@ -414,6 +477,7 @@ static int plan_spindash(result_t *result) {
         }
         int landed = advance(result, input);
         if (landed > 0) remember_plan(plan, g_frame - began);
+        if (landed > 0 && no_spin && g_frame < team->jump_best) team->jump_best = g_frame;
         if (landed) return landed > 0;
     }
     return 0;
@@ -443,9 +507,10 @@ static int plan_capsule(result_t *result) {
 
 // ---- workers -----------------------------------------------------------------------------------
 
-// Offers a state after a hit for the next level. Every parent has PER_PARENT places in the pool,
-// where its fastest results stay. The first level has only one parent, so there a random group is
-// used.
+// Offers a state after a hit for the next level. The pool has MAX_BEAM groups of places. A group
+// belongs to one parent, and the parent's fastest results stay there: 10, or with `pin` 4 for each
+// band. With fewer parents than groups, each parent gets several, so that the next level still has
+// many different states to start from.
 static void keep(result_t *result, int parent) {
     player_state_t state = player_state();
     result->frame = g_frame;
@@ -456,12 +521,20 @@ static void keep(result_t *result, int parent) {
     result->key = hash_mix(hash_mix(hash_mix(result->key, quantize(state.momx, opt.round_momentum)),
                                     quantize(state.momy, opt.round_momentum)),
                            quantize(state.momz, opt.round_momentum));
-    result_t
-        *places =
-            &team->pool[(team->level == 1 ? (int)(random_bits() % MAX_BEAM) : parent) * PER_PARENT],
-        *worst = NULL;
+    if (opt.pin) {
+        mobj_t *egg = boss();
+        if (egg) // the same place for Metal means little if the boss is somewhere else
+            result->key = hash_mix(hash_mix(result->key, quantize(UNITS(egg->x), 16)),
+                                   quantize(UNITS(egg->y), 16));
+        result->room = team->level < opt.hits ? boss_room() : 0; // after the last hit it is no use
+    }
+    int parents = team->level == 1 ? 1 : team->kept_states[team->level - 1];
+    int group = parent + parents * (random_bits() % (MAX_BEAM / parents));
+    int size = opt.pin ? PER_PARENT / BANDS : 10;
+    result_t *places = &team->pool[group * PER_PARENT + band_of(result->room) * size];
+    result_t *worst = NULL;
     // which place to use: that of the same result, else an empty one, else the slowest
-    for (int i = 0; i < PER_PARENT; i++) {
+    for (int i = 0; i < size; i++) {
         if (places[i].ok && places[i].key == result->key) {
             // the same result again: only a faster one counts
             if (places[i].frame <= result->frame) return;
@@ -482,19 +555,33 @@ static void keep(result_t *result, int parent) {
     worst->ok = 1;
 }
 
+// The frame of the hit, plus what it costs later if the boss is not stuck.
+static int expected(const result_t *result) {
+    return result->frame + (opt.pin ? BAND_COST[band_of(result->room)] : 0);
+}
+
 // Which of the kept states to go on from: any of them, or sometimes one that already led to a fast
-// hit.
+// hit. With `pin`, half of the time the band is drawn first, because there are often only a few
+// states in which the boss is stuck, and they need enough attempts too.
 static int pick_parent(void) {
     if (team->level == 1) return 0;
     if (team->hits && chance(.2)) {
         result_t *fastest = NULL;
         for (int i = 0; i < 4; i++) {
             result_t *drawn = &team->pool[random_bits() % POOL];
-            if (drawn->ok && (!fastest || drawn->frame < fastest->frame)) fastest = drawn;
+            if (drawn->ok && (!fastest || expected(drawn) < expected(fastest))) fastest = drawn;
         }
         if (fastest) return fastest->parent;
     }
-    return random_bits() % team->kept_states[team->level - 1];
+    int count = team->kept_states[team->level - 1], parent = random_bits() % count;
+    if (opt.pin && chance(.5)) {
+        int band = random_bits() % BANDS; // may be empty; then any state will do
+        for (int tries = 0; tries < 2000; tries++) {
+            int drawn = random_bits() % count;
+            if (band_of(team->beam[team->level - 1][drawn].room) == band) return drawn;
+        }
+    }
+    return parent;
 }
 
 // Gets to a kept state by playing all its inputs, takes a savestate there, and tries plan after
@@ -550,63 +637,87 @@ static void worker(int id) {
 
 // ---- levels ------------------------------------------------------------------------------------
 
-// For sorting: the earliest hit first.
-static int by_frame(const void *a, const void *b) {
-    return (*(result_t **)a)->frame - (*(result_t **)b)->frame;
+// For sorting: the earliest hit first; with `pin`, what it costs later counts too.
+static int by_expected(const void *a, const void *b) {
+    return expected(*(result_t **)a) - expected(*(result_t **)b);
 }
 
-// The latest hit that is kept on a level: `slack` frames after the fastest. With `beat`, it must
-// also leave enough time for what is still to come: at least `gap` frames for every other hit, and
-// `capsule_wait` from the last hit to the capsule. Attempts may run longer than this, because a hit
-// that is a little late still shows which plans work.
-static int keep_until(int level) {
-    int latest = team->best + team->slack[level];
+// The latest hit that is kept on a level: `slack` frames after `best`, the fastest of its band.
+// With `beat`, it must also leave enough time for what is still to come: at least `gap` frames for
+// every other hit, more if the boss is not stuck, and `capsule_wait` from the last hit to the
+// capsule. Attempts may run longer than this, because a hit that is a little late still shows which
+// plans work.
+static int keep_until(int level, int band, int best) {
+    int latest = best + team->slack[level];
     int needed =
         opt.beat - 1 - (level < CAPSULE ? opt.capsule_wait + opt.gap * (opt.hits - level) : 0);
+    if (opt.pin && level < opt.hits) needed -= BAND_COST[band];
     return opt.beat && needed < latest ? needed : latest;
 }
 
-// Chooses the states the next level starts from. Every frame from the fastest hit to the latest
-// allowed one gets the same number of places, and of states that round to the same only one is
-// kept. Returns how many. `at_best` becomes the number of results on the fastest frame.
-static int select_beam(int level, int *at_best) {
+// What select_beam() did, for the log.
+typedef struct {
+    int at_best; // results on the level's fastest frame
+    int best[BANDS], kept[BANDS];
+} selection_t;
+
+// Chooses the states the next level starts from, and returns how many. Every band gets the same
+// share of the beam (without `pin` there is only one). In a band, every frame from its fastest hit
+// to the latest allowed one gets the same number of places. Of states that round to the same, only
+// one is kept. With `pin`, places that are left over go to the best of the rest.
+static int select_beam(int level, selection_t *selected) {
     static result_t *sorted[POOL];
     static uint64_t seen[MAX_BEAM];
-    int count = 0, kept = 0, latest = keep_until(level), frame = -1, on_frame = 0;
-    *at_best = 0;
-    if (latest < team->best) return 0;
-    int quota = opt.beam / (latest - team->best + 1);
-    for (int i = 0; i < POOL; i++)
-        if (team->pool[i].ok && team->pool[i].frame <= latest) sorted[count++] = &team->pool[i];
+    int count = 0, kept = 0, bands = opt.pin ? BANDS : 1;
+    memset(selected, 0, sizeof *selected);
+    for (int band = 0; band < bands; band++)
+        selected->best[band] = 1 << 29;
+    for (int i = 0; i < POOL; i++) {
+        if (!team->pool[i].ok) continue;
+        int band = band_of(team->pool[i].room);
+        if (team->pool[i].frame < selected->best[band]) selected->best[band] = team->pool[i].frame;
+        selected->at_best += team->pool[i].frame == team->best;
+        sorted[count++] = &team->pool[i];
+    }
     // shuffle, so that chance decides between hits on the same frame
     for (int i = count - 1; i > 0; i--) {
         int j = random_bits() % (i + 1);
         result_t *swap = sorted[i];
         sorted[i] = sorted[j], sorted[j] = swap;
     }
-    qsort(sorted, count, sizeof *sorted, by_frame);
-    for (int i = 0; i < count && kept < opt.beam; i++) {
-        int duplicate = 0;
-        *at_best += sorted[i]->frame == team->best;
-        for (int other = 0; other < kept && !duplicate; other++)
-            duplicate = seen[other] == sorted[i]->key;
-        if (sorted[i]->frame != frame) frame = sorted[i]->frame, on_frame = 0;
-        if (duplicate || on_frame >= quota) continue;
-        on_frame++;
-        seen[kept] = sorted[i]->key;
-        team->beam[level][kept++] = *sorted[i];
-    }
+    qsort(sorted, count, sizeof *sorted, by_expected);
+    int on_frame[BANDS][64] = {0}; // how many are kept, by band and frames after its fastest hit
+    for (int pass = 0; pass < (opt.pin ? 2 : 1); pass++)
+        for (int i = 0; i < count && kept < opt.beam; i++) {
+            if (!sorted[i]) continue;
+            int band = band_of(sorted[i]->room), best = selected->best[band];
+            int latest = keep_until(level, band, best), after = sorted[i]->frame - best;
+            if (sorted[i]->frame > latest || after >= 64) continue;
+            int quota = opt.beam / bands / (latest - best + 1);
+            if (!pass && on_frame[band][after] >= (quota ? quota : 1)) continue;
+            int duplicate = 0;
+            for (int other = 0; other < kept && !duplicate; other++)
+                duplicate = seen[other] == sorted[i]->key;
+            if (!duplicate) {
+                on_frame[band][after]++;
+                selected->kept[band]++;
+                seen[kept] = sorted[i]->key;
+                team->beam[level][kept++] = *sorted[i];
+            }
+            sorted[i] = NULL;
+        }
     return kept;
 }
 
 // Searches one level for its number of seconds. Returns how many states were kept.
 static int run_level(int level) {
     double began = now();
-    int at_best = 0;
+    selection_t selected = {0};
     for (int i = 0; i < POOL; i++)
         team->pool[i].ok = 0;
     team->best = 1 << 29;
     team->trials = team->hits = 0;
+    team->jump_best = 1 << 29;
     team->level = level;
     team->stop = 0;
     if (level > 2 && level < CAPSULE) { // start with some plans that worked for the hit before
@@ -627,10 +738,19 @@ static int run_level(int level) {
         printf("STOPPED: a state did not replay, or a worker crashed\n");
         exit(3);
     }
-    team->kept_states[level] = team->hits ? select_beam(level, &at_best) : 0;
-    printf("level %d: best frame %d (%d there, %d kept), %ld trials, %ld hits, %.0fs\n", level,
-           team->hits ? team->best : -1, team->hits ? at_best : 0, team->kept_states[level],
-           team->trials, team->hits, now() - began);
+    team->kept_states[level] = team->hits ? select_beam(level, &selected) : 0;
+    printf("level %d: best frame %d (%d there, %d kept), %ld trials, %ld hits, %.0fs", level,
+           team->hits ? team->best : -1, selected.at_best, team->kept_states[level], team->trials,
+           team->hits, now() - began);
+    if (opt.jump > 0 && team->jump_best < 1 << 29)
+        printf("; without a spindash: %d", team->jump_best);
+    if (opt.pin && level < opt.hits) {
+        printf("; by the boss's room");
+        for (int band = 0; band < BANDS; band++)
+            if (selected.best[band] && selected.best[band] < 1 << 29)
+                printf(" <=%d: %d (%d kept)", BAND[band], selected.best[band], selected.kept[band]);
+    }
+    printf("\n");
     return team->kept_states[level];
 }
 
@@ -693,6 +813,9 @@ int main(int argc, char **argv) {
     opt.to = cfg_num(&config, "to", opt.hits + 1);
     opt.beat = cfg_num(&config, "beat", 0);
     opt.gap = cfg_num(&config, "gap", 39);
+    opt.pin = cfg_num(&config, "pin", 0);
+    opt.jump = cfg_num(&config, "jump", 0);
+    opt.jump_speed = cfg_num(&config, "jump_speed", 25);
     opt.capsule_wait = cfg_num(&config, "capsule_wait", 172);
     opt.beam = cfg_num(&config, "beam", MAX_BEAM);
     opt.cap_x = cfg_num(&config, "capsule_x", 4480);
