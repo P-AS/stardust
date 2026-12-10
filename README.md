@@ -240,6 +240,7 @@ fourth hit more time. Use the same build, movie and `start` for both.
 | `pin` | 0 | 1: also try to get the boss stuck, see above. 0: only look for early hits |
 | `jump`, `jump_speed` | 0, 25 | The share of new plans that only jump, without stopping to charge a spindash, from 0 to 1. They are used when Metal moves at no more than `jump_speed` map units per frame after the hit |
 | `from`, `to` | 1, the capsule | The first and last level to search |
+| `ties` | 0 | 1: also save the other capsule presses on the best frame, as `tie2.bin`, `tie3.bin` and so on, to pick from. They are the kept states, so no two are the same |
 | `hits` | 8 | Hits the boss takes |
 | `beam` | 600 | States kept per level, at most 600 |
 | `capsule_x`, `capsule_y` | 4480, 3712 | Where the capsule's button is, in map units |

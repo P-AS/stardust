@@ -77,17 +77,22 @@ static input_t *load_movie(const char *path, int *n) {
     return movie;
 }
 
-// Writes the inputs to best.bin in the folder `dir`. Uses open(), not fopen(): the core replaces
-// fopen() for writing, and nothing would reach the disk.
-static int save_inputs(const char *dir, const input_t *inputs, int n) {
+// Writes the inputs to the file `name` in the folder `dir`. Uses open(), not fopen(): the core
+// replaces fopen() for writing, and nothing would reach the disk.
+static int save_inputs_as(const char *dir, const char *name, const input_t *inputs, int n) {
     char path[4096];
-    snprintf(path, sizeof path, "%s/best.bin", dir);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
     ssize_t bytes = n * sizeof *inputs;
     int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int ok = file >= 0 && write(file, inputs, bytes) == bytes;
     if (file >= 0) ok &= !close(file);
     printf(ok ? "saved %s\n" : "NOT SAVED: %s\n", path);
     return ok;
+}
+
+// Writes the inputs to best.bin in the folder `dir`.
+static int save_inputs(const char *dir, const input_t *inputs, int n) {
+    return save_inputs_as(dir, "best.bin", inputs, n);
 }
 
 // Starts the game from power-on. The work folder holds the pk3 files (or links to them) and

@@ -84,7 +84,7 @@ typedef struct {
 
 // The settings. README.md explains each of them.
 static struct {
-    int start, workers, beam, hits, from, to, beat, gap, capsule_wait, pin;
+    int start, workers, beam, hits, from, to, beat, gap, capsule_wait, pin, ties;
     double seconds[MAX_LEVEL], cap_x, cap_y, round_position, round_momentum, reuse_local,
         reuse_global, jump, jump_speed;
 } opt;
@@ -835,6 +835,7 @@ int main(int argc, char **argv) {
     opt.beat = cfg_num(&config, "beat", 0);
     opt.gap = cfg_num(&config, "gap", 39);
     opt.pin = cfg_num(&config, "pin", 0);
+    opt.ties = cfg_num(&config, "ties", 0);
     opt.jump = cfg_num(&config, "jump", 0);
     opt.jump_speed = cfg_num(&config, "jump_speed", 25);
     opt.capsule_wait = cfg_num(&config, "capsule_wait", 172);
@@ -889,6 +890,14 @@ int main(int argc, char **argv) {
     const result_t *best = &team->beam[CAPSULE][0];
     printf("result: frame %d (%d frames), %ld trials\n", best->frame, best->count, trials);
     if (!save_inputs(out, best->inputs, best->count)) return 1;
+    // with `ties`: every other kept press on the same frame too, as tie2.bin, tie3.bin and so on
+    for (int i = 1, n = 1; opt.ties && i < team->kept_states[CAPSULE]; i++) {
+        const result_t *tie = &team->beam[CAPSULE][i];
+        if (tie->frame != best->frame) continue;
+        char name[32];
+        snprintf(name, sizeof name, "tie%d.bin", ++n);
+        if (!save_inputs_as(out, name, tie->inputs, tie->count)) return 1;
+    }
     fflush(stdout);
     _exit(0);
 }
