@@ -75,6 +75,8 @@ static dedup_t results;               // this step's results, without duplicates
 static presence_t presence;           // the status in Discord; only this main process uses it
 static const char *stage_name;        // what the status calls the stage
 static int best_finish;               // the frame of the fastest finish so far, in the movie
+static char partial_path[4200];       // out/partial.bin, see save_partial()
+static int line_from_file;            // 1 while the line comes from the `line` file, not a movie
 
 // ---- workers -----------------------------------------------------------------------------------
 //
@@ -253,6 +255,24 @@ static int select_beam(int step, selection_t *sel) {
     return kept;
 }
 
+// Saves the inputs of the best state kept after this step as partial.bin in the `out` folder,
+// from the start frame. If a search goes wrong later, for example when every kept state is stuck,
+// a new search can start from this file instead of from the beginning.
+static void save_partial(int step) {
+    static input_t path[MAX_CHUNK * MAX_STEPS];
+    int best = -1;
+    for (int i = 0; i < team->kept_states[step]; i++)
+        if (!beam[step][i].is_movie && (best < 0 || beam[step][i].reward > beam[step][best].reward))
+            best = i;
+    if (best < 0) return;
+    int n = path_to(step, best, path);
+    int file = open(partial_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file < 0) return;
+    if (write(file, path, n * sizeof *path) != (ssize_t)(n * sizeof *path))
+        dprintf(2, "partial.bin: short write\n");
+    close(file);
+}
+
 // The first line of the Discord status, such as "route: Greenflower 1".
 static const char *details_text(void) {
     static char text[160];
@@ -264,7 +284,7 @@ static const char *details_text(void) {
 // fastest finish to `out` and returns how many, or 0 if nothing finished.
 static int search(int round, input_t *out) {
     memset(&beam[0][0], 0, sizeof(result_t));
-    beam[0][0].is_movie = 1;
+    beam[0][0].is_movie = !line_from_file; // a line from a file has no inputs to replay
     team->kept_states[0] = 1;
     team->win_score = 1e9;
     team->wins = 0;
@@ -311,6 +331,7 @@ static int search(int round, input_t *out) {
                  step + 1, opt.start + (step + 1) * line_opt.chunk);
         presence_update(&presence, details_text(), state);
         if (!team->kept_states[step + 1]) return 0;
+        save_partial(step + 1);
     }
     return 0;
 }
@@ -335,6 +356,7 @@ int main(int argc, char **argv) {
         perror("out");
         return 1;
     }
+    snprintf(partial_path, sizeof partial_path, "%s/partial.bin", out);
     opt.start = cfg_num(&config, "start", 0);
     opt.workers = cfg_num(&config, "workers", sysconf(_SC_NPROCESSORS_ONLN));
     opt.beam = cfg_num(&config, "beam", 2000);
@@ -347,6 +369,7 @@ int main(int argc, char **argv) {
     presence_start(&presence, cfg_str(&config, "discord", NULL));
     stage_name = cfg_str(&config, "discord_stage", NULL);
     if (!stage_name) stage_name = presence_default_name(argv[1]);
+    const char *line_file = cfg_str(&config, "line", NULL);
     if (cfg_unknown(&config)) return 1;
     if (line_opt.chunk < 1 || line_opt.chunk > MAX_CHUNK || opt.beam < 2 || opt.start >= nmovie ||
         opt.batch < 1) {
@@ -364,6 +387,14 @@ int main(int argc, char **argv) {
     results.items = shared_memory(results.size * results.item);
     results.dropped = &team->dropped;
 
+    // with `line`, the line to follow comes from that file; it is read now, before the game
+    // changes the folder
+    int line_points = line_file ? load_line_file(line_file) : 0;
+    if (line_file && !line_points) {
+        printf("no points in %s\n", line_file);
+        return 1;
+    }
+
     // play the movie up to the start frame; all workers begin there
     start_game(work);
     while (g_frame < opt.start)
@@ -376,15 +407,25 @@ int main(int argc, char **argv) {
     UINT64 *digest = shared_memory(4096);
     int frames = nmovie - opt.start;
     if (line_opt.goal && line_opt.goal < frames) frames = line_opt.goal;
-    frames = record_line(movie + opt.start, frames, guide->line, &guide->length, &guide->exit_state,
-                         digest);
-    if (!frames) {
-        printf("the movie does not finish from frame %d\n", opt.start);
-        return 1;
+    double score;
+    if (line_points) {
+        // nothing to beat yet: any finish is kept, and the next round follows it
+        frames = line_points;
+        score = 1e9;
+        line_from_file = 1;
+        printf("line: %d points from %s; the movie's own inputs are not used\n", line_points,
+               line_file);
+    } else {
+        frames = record_line(movie + opt.start, frames, guide->line, &guide->length,
+                             &guide->exit_state, digest);
+        if (!frames) {
+            printf("the movie does not finish from frame %d\n", opt.start);
+            return 1;
+        }
+        memcpy(best, movie + opt.start, frames * sizeof *best);
+        score = finish_score(&guide->exit_state, frames);
+        printf("movie: finishes on frame %d (%d frames)\n", opt.start + frames, frames);
     }
-    memcpy(best, movie + opt.start, frames * sizeof *best);
-    double score = finish_score(&guide->exit_state, frames);
-    printf("movie: finishes on frame %d (%d frames)\n", opt.start + frames, frames);
     best_finish = opt.start + frames;
 
     // every round starts from the best line so far
@@ -411,6 +452,8 @@ int main(int argc, char **argv) {
             guide->length = *new_length;
             if (line_opt.goal) line_opt.goal = frames; // the same place, on the new line
             best_finish = opt.start + frames;
+            line_from_file = 0; // from now on the line is a movie's, and can be replayed
+            guide->from_file = 0;
             if (!save_inputs(out, best, frames)) return 1;
         }
     }

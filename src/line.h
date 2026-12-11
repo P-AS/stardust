@@ -25,6 +25,7 @@ typedef struct {
 // What every attempt is compared with.
 typedef struct {
     volatile int length;       // entries in `line`: the movie's frames, and one more for the finish
+    volatile int from_file;    // 1: the line was read from a file and its inputs are made up
     player_state_t exit_state; // where the first movie finished, see finish_score()
     line_frame_t line[MAX_LINE];
 } guide_t;
@@ -33,7 +34,7 @@ static guide_t *guide;
 // The settings both searches have. README.md explains each of them.
 static struct {
     int chunk, goal;
-    double z_weight, speed_weight, dev_weight, explore, round_position, round_momentum;
+    double z_weight, speed_weight, dev_weight, dash_weight, explore, round_position, round_momentum;
 } line_opt;
 
 // Reads them, with the defaults.
@@ -43,6 +44,7 @@ static void line_settings(config_t *c) {
     line_opt.z_weight = cfg_num(c, "z_weight", .5);
     line_opt.speed_weight = cfg_num(c, "speed_weight", 4);
     line_opt.dev_weight = cfg_num(c, "dev_weight", 0);
+    line_opt.dash_weight = cfg_num(c, "dash_weight", 0);
     line_opt.explore = cfg_num(c, "explore", .3);
     line_opt.round_position = cfg_num(c, "quantize_position", 16);
     line_opt.round_momentum = cfg_num(c, "quantize_momentum", 2);
@@ -63,10 +65,58 @@ static int finished(const player_state_t *state, double line_pos) {
 
 // Speed shoes make such a difference that a state with them and one without cannot be compared.
 // They may run out a little earlier or later than in the movie, so near the end both count as the
-// same.
+// same. A line read from a file (see load_line_file) does not know about shoes: its points have
+// `shoes` set to -1, and then any state counts as the same.
 static int same_shoes(const player_state_t *a, const player_state_t *b) {
     enum { MARGIN = 70 }; // frames
+    if (a->shoes < 0 || b->shoes < 0) return 1;
     return !(a->shoes > MARGIN && !b->shoes) && !(b->shoes > MARGIN && !a->shoes);
+}
+
+// Reads a line to follow from a text file instead of taking it from a movie, for a stage that has
+// no movie yet. The file has one point for every frame: "x y z" in map units, one line each, such
+// as the positions of a ghost (a replay of someone else's run). Empty lines and lines starting with
+// '#' are skipped.
+//
+// Only the points are used. The input of every point is made up: forward 50 toward the next point,
+// no buttons. Attempts change it as they would change a movie's inputs, so jumps and spins are
+// found by the search itself. Returns the number of points, or 0 if the file cannot be read.
+static int load_line_file(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        perror(path);
+        return 0;
+    }
+    char text[256];
+    int n = 0;
+    while (n < MAX_LINE - 1 && fgets(text, sizeof text, file)) {
+        player_state_t *point = &guide->line[n].state;
+        memset(&guide->line[n], 0, sizeof guide->line[n]);
+        if (text[0] == '#' || sscanf(text, "%lf %lf %lf", &point->x, &point->y, &point->z) != 3)
+            continue;
+        point->shoes = -1;
+        n++;
+    }
+    fclose(file);
+    if (n < 2) return 0;
+    for (int i = 0; i < n; i++) {
+        player_state_t *point = &guide->line[i].state;
+        const player_state_t *next = &guide->line[i + 1 < n ? i + 1 : i].state,
+                             *before = &guide->line[i ? i - 1 : 0].state;
+        // the momentum is how far the line moves from one frame to the next
+        point->momx = i + 1 < n ? next->x - point->x : point->x - before->x;
+        point->momy = i + 1 < n ? next->y - point->y : point->y - before->y;
+        point->momz = i + 1 < n ? next->z - point->z : point->z - before->z;
+        point->speed = hypot(point->momx, point->momy);
+        guide->line[i].input = (input_t){50, 0, 0, 0, 0};
+        guide->line[i].direction = point->speed > 0 ? to_game_angle(atan2(point->momy, point->momx))
+                                                    : (i ? guide->line[i - 1].direction : 0);
+    }
+    guide->line[n] = guide->line[n - 1];
+    guide->length = n + 1;
+    guide->from_file = 1;
+    guide->exit_state = guide->line[n - 1].state;
+    return n;
 }
 
 // Where along the movie's line is this state? The answer is in frames of the movie, with a
@@ -109,8 +159,10 @@ static double reward(const player_state_t *s, double line_pos, double line_dist,
     // the extra speed in the direction of the line, as a part of the movie's own speed
     if (length > 1)
         extra_speed = ((s->momx - a->momx) * dx + (s->momy - a->momy) * dy) / length / length;
+    // Dash mode is worth frames later on, so with `dash_weight` building it up counts now: that
+    // many frames for every 100 dash tics (see player_state_t)
     return line_pos - frames + line_opt.speed_weight * extra_speed -
-           line_opt.dev_weight * line_dist / 100;
+           line_opt.dev_weight * line_dist / 100 + line_opt.dash_weight * s->dash_tics / 100;
 }
 
 // A number that says which states count as the same (see dedup.h). It is made from the rounded
@@ -187,6 +239,11 @@ static input_t plan_input(const plan_t *plan, const player_state_t *state, doubl
     double dir = from_game_angle(movie->direction);
     int forward = movie->input.forward, side = movie->input.side,
         buttons = movie->input.buttons & (B_JUMP | B_SPIN);
+    // A line from a file has no buttons. There, keep holding what the player holds now, so that a
+    // jump held for a float or a spindash being charged can last longer than one step.
+    if (guide->from_file)
+        buttons =
+            (state->flags & PF_JUMPDOWN ? B_JUMP : 0) | (state->flags & PF_SPINDOWN ? B_SPIN : 0);
     if (plan->to_point) {
         int target_frame = at + plan->look_ahead > last ? last : at + plan->look_ahead;
         const player_state_t *target = &guide->line[target_frame].state;

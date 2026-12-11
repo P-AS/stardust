@@ -13,6 +13,7 @@
 #include "p_tick.h"
 #include "g_game.h"
 #include "r_state.h"
+#include "r_skins.h"
 #include "s_sound.h"
 #include "i_sound.h"
 #include "srb2-driver.h"
@@ -135,6 +136,10 @@ typedef struct {
     int shoes;               // frames of speed shoes left
     unsigned flags;          // the game's player flags (PF_...): jumping, spinning and so on
     unsigned short angle;    // the way the player faces; a full circle is 65536
+    // Metal Sonic's dash mode, counted in tics: the game's counter (1 a tic at speed 30 or more, up
+    // to 108; dash mode starts at 105), plus the ground tics in dash mode that raised his top speed
+    // (0.2 a tic, from 36 up to 72: up to 180 more). 0 for a character without dash mode.
+    double dash_tics;
 } player_state_t;
 
 static player_state_t player_state(void) {
@@ -155,6 +160,9 @@ static player_state_t player_state(void) {
     s.dead = player->playerstate != PST_LIVE;
     s.hurt = player->powers[pw_flashing] != 0;
     s.shoes = player->powers[pw_sneakers];
+    if (player->charflags & SF_DASHMODE)
+        s.dash_tics = (player->dashmode < DASHMODE_MAX ? player->dashmode : DASHMODE_MAX) +
+                      UNITS(player->normalspeed - skins[player->skin]->normalspeed) / .2;
     return s;
 }
 

@@ -147,6 +147,28 @@ yet: a lead can disappear at the next jump. Only the finish counts.
 | `dev_weight` | 0 | How many frames the reward drops for every 100 map units from the line |
 | `explore` | 0.3 | The share of attempts that run for a point further on, from 0 to 1 |
 | `quantize_position`, `quantize_momentum` | 16, 2 | What position (map units) and momentum (map units per frame) are rounded to when looking for duplicates. Larger numbers make more states count as the same |
+| `dash_weight` | 0 | How much Metal Sonic's dash mode counts in the reward: this many frames for every 100 **dash tics**. Dash tics are the game's dash counter (up to 108; dash mode starts at 105) plus the ground tics in dash mode that raised his top speed (0.2 a tic, from 36 to 72, so up to 180). With 6, reaching dash mode counts like being about 6 frames ahead. Use it where the route needs dash mode later, so that states which lose it are not kept |
+| `line` | none | A text file with a line to follow, for a stage that has no movie yet. See below |
+
+### A stage without a movie: `line`
+
+`route` normally needs a movie that already finishes the stage. For a new stage, give it a line to follow instead:
+`line = path.txt`, a text file with one point for every frame, `x y z` in map units, such as the positions of a ghost
+(someone else's replay) or points you wrote yourself. Lines starting with `#` are skipped. The first point is where the
+player is on the `start` frame.
+
+- Only the points are used. The line's own inputs are made up: forward 50 toward the next point, no buttons. Attempts
+  change them as usual, and they keep holding the buttons the player already holds, so a jump held for a float or a
+  spindash being charged can last longer than one step.
+- The movie only has to reach `start`. The first finish is kept whatever its time, and later rounds follow its line.
+- Speed shoes are not known on such a line, so states with and without them are compared as if they were the same.
+- Set `goal` to search only part of the stage, up to that many points along the line. The result is saved as `best.bin`.
+
+### `partial.bin`
+
+After every step `route` saves the inputs of the best kept state, from `start`, as `partial.bin` in the `out` folder. If
+a search goes wrong part of the way, for example when every kept state is stuck behind a wall, a new search can start
+from that file (splice it into the movie) instead of from the beginning.
 
 ## How `scatter` works
 
@@ -177,7 +199,7 @@ It does not end by itself. Set `seconds`, or `patience` to stop when nothing fas
 finish is saved at once.
 
 It can use the same settings file as `route`. These settings mean the same: `work`, `movie`, `out`, `start`, `goal`,
-`chunk`, `workers`, `max_dev`, `z_weight`, `speed_weight`, `dev_weight`, `explore`, `quantize_position` and
+`chunk`, `workers`, `max_dev`, `z_weight`, `speed_weight`, `dev_weight`, `dash_weight`, `explore`, `quantize_position` and
 `quantize_momentum`. It ignores `beam`, `trials`, `rounds` and `per_parent`. Its own:
 
 | Setting | Default | What it does |
