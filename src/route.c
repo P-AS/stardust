@@ -76,6 +76,7 @@ static presence_t presence;           // the status in Discord; only this main p
 static const char *stage_name;        // what the status calls the stage
 static int best_finish;               // the frame of the fastest finish so far, in the movie
 static char partial_path[4200];       // out/partial.bin, see save_partial()
+static const char *out_dir;           // the `out` folder
 static int line_from_file;            // 1 while the line comes from the `line` file, not a movie
 
 // ---- workers -----------------------------------------------------------------------------------
@@ -255,6 +256,17 @@ static int select_beam(int step, selection_t *sel) {
     return kept;
 }
 
+// Writes inputs to a file in the `out` folder, without a message in the log.
+static void save_inputs_quietly(const char *name, const input_t *inputs, int n) {
+    char path[4200];
+    snprintf(path, sizeof path, "%s/%s", out_dir, name);
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file < 0) return;
+    if (write(file, inputs, n * sizeof *inputs) != (ssize_t)(n * sizeof *inputs))
+        dprintf(2, "%s: short write\n", name);
+    close(file);
+}
+
 // Saves the inputs of the best state kept after this step as partial.bin in the `out` folder,
 // from the start frame. If a search goes wrong later, for example when every kept state is stuck,
 // a new search can start from this file instead of from the beginning.
@@ -266,6 +278,10 @@ static void save_partial(int step) {
             best = i;
     if (best < 0) return;
     int n = path_to(step, best, path);
+    // also keep one file for every step, partial-<frame>.bin, to go back further than the last step
+    char name[64];
+    snprintf(name, sizeof name, "partial-%d.bin", opt.start + n);
+    save_inputs_quietly(name, path, n);
     int file = open(partial_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (file < 0) return;
     if (write(file, path, n * sizeof *path) != (ssize_t)(n * sizeof *path))
@@ -357,6 +373,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     snprintf(partial_path, sizeof partial_path, "%s/partial.bin", out);
+    out_dir = out;
     opt.start = cfg_num(&config, "start", 0);
     opt.workers = cfg_num(&config, "workers", sysconf(_SC_NPROCESSORS_ONLN));
     opt.beam = cfg_num(&config, "beam", 2000);

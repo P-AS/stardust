@@ -166,7 +166,8 @@ player is on the `start` frame.
 
 ### `partial.bin`
 
-After every step `route` saves the inputs of the best kept state, from `start`, as `partial.bin` in the `out` folder. If
+After every step `route` saves the inputs of the best kept state, from `start`, as `partial.bin` in the `out` folder, and
+also as `partial-<frame>.bin`, named after the frame the step ended on, so earlier steps are kept too. If
 a search goes wrong part of the way, for example when every kept state is stuck behind a wall, a new search can start
 from that file (splice it into the movie) instead of from the beginning.
 
