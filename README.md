@@ -14,6 +14,7 @@ and loads a savestate in about 0.1 ms.
 | `scatter` | The same job as `route`, searched in another way. `route` has done better so far |
 | `boss` | The fastest way to land every hit on the Egg Mobile (Greenflower 3) and press the capsule |
 | `play` | Plays a movie from power-on without savestates: when each stage starts and ends, and whether every input is legal |
+| `shot` | A screenshot of a movie on one frame, as a PNG, without opening Chimera |
 
 New here? Read [Words used here](#words-used-here) first, then [Use](#use).
 
@@ -84,6 +85,12 @@ native build clears it.
    setting, and the frame on which the old movie finishes (the search prints it).
 5. Check it from power-on: `build/play work new.bin`
 6. `scripts/movie.py to-lines new.bin lines.txt` writes Chimera input lines.
+
+To see where a movie is on some frame, take a screenshot: `build/shot work new.bin 3162 shot.png 2`. It plays the movie
+from power-on up to that frame (3162 frames) and saves the picture as Chimera would show it on that frame, in the
+resolution of the project's settings, here made twice as big. A search's partial.bin starts at its `start` frame, so
+splice it into the movie first. It takes about as long as playing the movie with pictures, some 15 seconds for 3,000
+frames.
 
 The game prints a lot of messages of its own. Put `2>/dev/null` after the command to see only the search's log.
 

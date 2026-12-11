@@ -3,7 +3,7 @@
 -include config.mk
 export CORE MINIBOX
 
-TOOLS = build/route build/scatter build/boss build/play
+TOOLS = build/route build/scatter build/boss build/play build/shot
 HEADERS = $(wildcard src/*.h)
 LINK = $(HEADERS) scripts/link.sh build/core.sh
 
