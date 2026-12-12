@@ -160,9 +160,11 @@ static double reward(const player_state_t *s, double line_pos, double line_dist,
     if (length > 1)
         extra_speed = ((s->momx - a->momx) * dx + (s->momy - a->momy) * dy) / length / length;
     // Dash mode is worth frames later on, so with `dash_weight` building it up counts now: that
-    // many frames for every 100 dash tics (see player_state_t)
+    // many frames for every 100 dash tics (see player_state_t). Not while a spindash is charged:
+    // charging builds the counter standing still, which would pay for waiting.
+    double dash = s->flags & PF_STARTDASH ? 0 : s->dash_tics;
     return line_pos - frames + line_opt.speed_weight * extra_speed -
-           line_opt.dev_weight * line_dist / 100 + line_opt.dash_weight * s->dash_tics / 100;
+           line_opt.dev_weight * line_dist / 100 + line_opt.dash_weight * dash / 100;
 }
 
 // A number that says which states count as the same (see dedup.h). It is made from the rounded
